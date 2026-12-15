@@ -171,3 +171,27 @@ sphinx_*/
 
 # Local makefile
 Makefile.local
+
+
+/MSRtraces/
+/fioAli/
+/fioMSR/
+/graph/
+/docs/
+/analysis/
+/AliTraces/
+/planprompt/
+/ref/
+/result/
+__pycache/
+
+MSRtraces/
+fioAli/
+fioMSR/
+graph/
+docs/
+analysis/
+AliTraces/
+planprompt/
+ref/
+result/

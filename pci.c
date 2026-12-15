@@ -375,9 +375,6 @@ static void __init_nvme_ctrl_regs(struct pci_dev *dev)
 			.to = 1,
 			.mpsmin = 0,
 			.mqes = 1024 - 1, // 0-based value
-#if (SUPPORTED_SSD_TYPE(ZNS))
-			.css = CAP_CSS_BIT_SPECIFIC,
-#endif
 		},
 		.vs = {
 			.mjr = 1,
@@ -434,8 +431,14 @@ struct nvmev_dev *VDEV_INIT(void)
 {
 	struct nvmev_dev *nvmev_vdev;
 	nvmev_vdev = kzalloc(sizeof(*nvmev_vdev), GFP_KERNEL);
+	if (!nvmev_vdev)
+		return NULL;
 
 	nvmev_vdev->virtDev = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!nvmev_vdev->virtDev) {
+		kfree(nvmev_vdev);
+		return NULL;
+	}
 
 	nvmev_vdev->pcihdr = nvmev_vdev->virtDev + OFFS_PCI_HDR;
 	nvmev_vdev->pmcap = nvmev_vdev->virtDev + OFFS_PCI_PM_CAP;
@@ -450,6 +453,8 @@ struct nvmev_dev *VDEV_INIT(void)
 
 void VDEV_FINALIZE(struct nvmev_dev *nvmev_vdev)
 {
+	if (!nvmev_vdev)
+		return;
 	if (nvmev_vdev->msix_table)
 		memunmap(nvmev_vdev->msix_table);
 
@@ -562,7 +567,6 @@ static void PCI_PCIECAP_SETTINGS(struct pcie_cap *pciecap)
 
 static void PCI_EXTCAP_SETTINGS(struct pci_ext_cap *ext_cap)
 {
-	off_t offset = 0;
 	void *ext_cap_base = ext_cap;
 
 	/* AER */

@@ -3,74 +3,86 @@
 #ifndef _NVMEVIRT_SSD_CONFIG_H
 #define _NVMEVIRT_SSD_CONFIG_H
 
-/* SSD Model */
-#define INTEL_OPTANE 0
+/* NAND hardware model; the FTL algorithm is selected independently below. */
 #define SAMSUNG_970PRO 1
-#define ZNS_PROTOTYPE 2
-#define KV_PROTOTYPE 3
-#define WD_ZN540 4
+#ifndef BASE_SSD
+#define BASE_SSD SAMSUNG_970PRO
+#endif
+#if BASE_SSD != SAMSUNG_970PRO
+#error "Only the SAMSUNG_970PRO NAND model is supported"
+#endif
 
-/* SSD Type */
-#define SSD_TYPE_NVM 0
-#define SSD_TYPE_CONV 1
-#define SSD_TYPE_ZNS 2
-#define SSD_TYPE_KV 3
+/* Change this value, rebuild, and reload nvmev.ko to select another FTL. */
+#ifndef NVMEV_FTL_TYPE
+#define NVMEV_FTL_TYPE "learnedftl"
+#endif
 
-/* Cell Mode */
-#define CELL_MODE_UNKNOWN 0
+#ifndef LEARNEDFTL_OP_PERCENT
+#define LEARNEDFTL_OP_PERCENT 7U
+#endif
+
+/* Default prediction-error bound. The leaftl_gamma module parameter can override it. */
+#ifndef LEAFTL_DEFAULT_GAMMA
+#define LEAFTL_DEFAULT_GAMMA 16
+#endif
+
+/* LeaFTL uses one GMD slot per Group. The last Group may be partial. */
+#ifndef LEAFTL_GROUP_LPNS
+#define LEAFTL_GROUP_LPNS 256
+#endif
+#if LEAFTL_GROUP_LPNS <= 0
+#error "LEAFTL_GROUP_LPNS must be positive"
+#endif
+
+/* Emit a LeaFTL Group snapshot for each closed latency interval. */
+#ifndef LEAFTL_GROUP_LOG
+#define LEAFTL_GROUP_LOG 1
+#endif
+
+/* LeaFTL-specific OP leaves room for Mapping Pages and their GC reserve. */
+#ifndef LEAFTL_OP_PERCENT
+#define LEAFTL_OP_PERCENT 8
+#endif
+#if LEAFTL_OP_PERCENT < 0 || LEAFTL_OP_PERCENT > 4294967295ULL
+#error "LEAFTL_OP_PERCENT must be a nonnegative u32 integer percentage"
+#endif
+
+/* LeaFTL periodic Compaction policies; ignored by conv/dftl. OR the flags,
+ * or use 0 to disable both. Capacity-driven Compaction remains mandatory. */
+#define LEAFTL_COMPACT_GROUP_REQUESTS (1U << 0)
+#define LEAFTL_COMPACT_PARTITION_BYTES (1U << 1)
+#ifndef LEAFTL_COMPACTION_MODE
+#define LEAFTL_COMPACTION_MODE LEAFTL_COMPACT_PARTITION_BYTES
+#endif
+#ifndef LEAFTL_GROUP_COMPACT_REQUESTS
+#define LEAFTL_GROUP_COMPACT_REQUESTS 16ULL
+#endif
+#ifndef LEAFTL_PARTITION_COMPACT_BYTES
+#define LEAFTL_PARTITION_COMPACT_BYTES (1ULL << 30) /* 1 GiB of host writes/part */
+#endif
+#if (LEAFTL_COMPACTION_MODE & ~(LEAFTL_COMPACT_GROUP_REQUESTS | LEAFTL_COMPACT_PARTITION_BYTES))
+#error "Invalid LeaFTL Compaction policy bits"
+#endif
+#if LEAFTL_GROUP_COMPACT_REQUESTS <= 0 || LEAFTL_PARTITION_COMPACT_BYTES <= 0
+#error "LeaFTL Compaction thresholds must be positive"
+#endif
+
+/* Cell modes used by the NAND timing model. */
 #define CELL_MODE_SLC 1
 #define CELL_MODE_MLC 2
 #define CELL_MODE_TLC 3
 #define CELL_MODE_QLC 4
 
-/* Must select one of INTEL_OPTANE, SAMSUNG_970PRO, or ZNS_PROTOTYPE
- * in Makefile */
-
-#if (BASE_SSD == INTEL_OPTANE)
 #define NR_NAMESPACES 1
 
-#define NS_SSD_TYPE_0 SSD_TYPE_NVM
 #define NS_CAPACITY_0 (0)
-#define NS_SSD_TYPE_1 NS_SSD_TYPE_0
-#define NS_CAPACITY_1 (0)
-#define MDTS (5)
-#define CELL_MODE (CELL_MODE_UNKNOWN)
-
-#define LBA_BITS (9)
-#define LBA_SIZE (1 << LBA_BITS)
-
-#elif (BASE_SSD == KV_PROTOTYPE)
-#define NR_NAMESPACES 1
-
-#define NS_SSD_TYPE_0 SSD_TYPE_KV
-#define NS_CAPACITY_0 (0)
-#define NS_SSD_TYPE_1 NS_SSD_TYPE_0
-#define NS_CAPACITY_1 (0)
-#define MDTS (5)
-#define CELL_MODE (CELL_MODE_MLC)
-
-enum {
-	ALLOCATOR_TYPE_BITMAP,
-	ALLOCATOR_TYPE_APPEND_ONLY,
-};
-
-#define KV_MAPPING_TABLE_SIZE GB(1)
-#define ALLOCATOR_TYPE ALLOCATOR_TYPE_APPEND_ONLY
-
-#define LBA_BITS (9)
-#define LBA_SIZE (1 << LBA_BITS)
-
-#elif (BASE_SSD == SAMSUNG_970PRO)
-#define NR_NAMESPACES 1
-
-#define NS_SSD_TYPE_0 SSD_TYPE_CONV
-#define NS_CAPACITY_0 (0)
-#define NS_SSD_TYPE_1 NS_SSD_TYPE_0
 #define NS_CAPACITY_1 (0)
 #define MDTS (6)
 #define CELL_MODE (CELL_MODE_MLC)
 
-#define SSD_PARTITIONS (4)
+#ifndef SSD_PARTITIONS
+#define SSD_PARTITIONS (1)
+#endif
 #define NAND_CHANNELS (8)
 #define LUNS_PER_NAND_CH (2)
 #define PLNS_PER_LUN (1)
@@ -81,7 +93,7 @@ enum {
 static_assert((ONESHOT_PAGE_SIZE % FLASH_PAGE_SIZE) == 0);
 
 #define MAX_CH_XFER_SIZE KB(16) /* to overlap with pcie transfer */
-#define WRITE_UNIT_SIZE (512)
+#define WRITE_UNIT_SIZE (512)   
 
 #define NAND_CHANNEL_BANDWIDTH (800ull) //MB/s
 #define PCIE_BANDWIDTH (3360ull) //MB/s
@@ -105,153 +117,15 @@ static_assert((ONESHOT_PAGE_SIZE % FLASH_PAGE_SIZE) == 0);
 #define GLOBAL_WB_SIZE (NAND_CHANNELS * LUNS_PER_NAND_CH * ONESHOT_PAGE_SIZE * 2)
 #define WRITE_EARLY_COMPLETION 1
 
-#define LBA_BITS (9)
-#define LBA_SIZE (1 << LBA_BITS)
-
-#elif (BASE_SSD == ZNS_PROTOTYPE)
-#define NR_NAMESPACES 1
-
-#define NS_SSD_TYPE_0 SSD_TYPE_ZNS
-#define NS_CAPACITY_0 (0)
-#define NS_SSD_TYPE_1 NS_SSD_TYPE_0
-#define NS_CAPACITY_1 (0)
-#define MDTS (6)
-#define CELL_MODE (CELL_MODE_TLC)
-
-#define SSD_PARTITIONS (1)
-#define NAND_CHANNELS (8)
-#define LUNS_PER_NAND_CH (16)
-#define FLASH_PAGE_SIZE KB(64)
-#define PLNS_PER_LUN (1) /* not used*/
-#define DIES_PER_ZONE (1)
-
-#if 0
-/* Real device configuration. Need to modify kernel to support zone size which is not power of 2*/
-#define ONESHOT_PAGE_SIZE (FLASH_PAGE_SIZE * 3)
-#define ZONE_SIZE MB(96) /* kernal only support zone size which is power of 2 */
-#else /* If kernel is not modified, use this config for just testing ZNS*/
-#define ONESHOT_PAGE_SIZE (FLASH_PAGE_SIZE * 2)
-#define ZONE_SIZE MB(32)
-#endif
-static_assert((ONESHOT_PAGE_SIZE % FLASH_PAGE_SIZE) == 0);
-
-#define MAX_CH_XFER_SIZE (FLASH_PAGE_SIZE) /* to overlap with pcie transfer */
-#define WRITE_UNIT_SIZE (ONESHOT_PAGE_SIZE)
-
-#define NAND_CHANNEL_BANDWIDTH (800ull) //MB/s
-#define PCIE_BANDWIDTH (3200ull) //MB/s
-
-#define NAND_4KB_READ_LATENCY_LSB (25485)
-#define NAND_4KB_READ_LATENCY_MSB (25485)
-#define NAND_4KB_READ_LATENCY_CSB (25485)
-#define NAND_READ_LATENCY_LSB (40950)
-#define NAND_READ_LATENCY_MSB (40950)
-#define NAND_READ_LATENCY_CSB (40950)
-#define NAND_PROG_LATENCY (1913640)
-#define NAND_ERASE_LATENCY (0)
-
-#define FW_4KB_READ_LATENCY (37540 - 7390 + 2000)
-#define FW_READ_LATENCY (37540 - 7390 + 2000)
-#define FW_WBUF_LATENCY0 (0)
-#define FW_WBUF_LATENCY1 (0)
-#define FW_CH_XFER_LATENCY (413)
-#define OP_AREA_PERCENT (0)
-
-#define GLOBAL_WB_SIZE (NAND_CHANNELS * LUNS_PER_NAND_CH * ONESHOT_PAGE_SIZE * 2)
-#define ZONE_WB_SIZE (0)
-#define WRITE_EARLY_COMPLETION 0
-
-/* Don't modify followings. BLK_SIZE is caculated from ZONE_SIZE and DIES_PER_ZONE */
-#define BLKS_PER_PLN 0 /* BLK_SIZE should not be 0 */
-#define BLK_SIZE (ZONE_SIZE / DIES_PER_ZONE)
-static_assert((ZONE_SIZE % DIES_PER_ZONE) == 0);
-
-/* For ZRWA */
-#define MAX_ZRWA_ZONES (0)
-#define ZRWAFG_SIZE (0)
-#define ZRWA_SIZE (0)
-#define ZRWA_BUFFER_SIZE (0)
+/* Request-driven latency reporting interval, in CPU-clock nanoseconds. */
+#define LATENCY_INTERVAL_NS 1000000000ULL
 
 #define LBA_BITS (9)
 #define LBA_SIZE (1 << LBA_BITS)
 
-#elif (BASE_SSD == WD_ZN540)
-#define NR_NAMESPACES 1
-
-#define NS_SSD_TYPE_0 SSD_TYPE_ZNS
-#define NS_CAPACITY_0 (0)
-#define NS_SSD_TYPE_1 NS_SSD_TYPE_0
-#define NS_CAPACITY_1 (0)
-#define MDTS (6)
-#define CELL_MODE (CELL_MODE_TLC)
-
-#define SSD_PARTITIONS (1)
-#define NAND_CHANNELS (8)
-#define LUNS_PER_NAND_CH (4)
-#define PLNS_PER_LUN (1) /* not used*/
-#define DIES_PER_ZONE (NAND_CHANNELS * LUNS_PER_NAND_CH)
-
-#define FLASH_PAGE_SIZE KB(32)
-#define ONESHOT_PAGE_SIZE (FLASH_PAGE_SIZE * 3)
-/*In an emulator environment, it may be too large to run an application
-  which requires a certain number of zones or more.
-  So, adjust the zone size to fit your environment */
-#define ZONE_SIZE GB(2ULL)
-
-static_assert((ONESHOT_PAGE_SIZE % FLASH_PAGE_SIZE) == 0);
-
-#define MAX_CH_XFER_SIZE (FLASH_PAGE_SIZE) /* to overlap with pcie transfer */
-#define WRITE_UNIT_SIZE (512)
-
-#define NAND_CHANNEL_BANDWIDTH (450ull) //MB/s
-#define PCIE_BANDWIDTH (3050ull) //MB/s
-
-#define NAND_4KB_READ_LATENCY_LSB (50000)
-#define NAND_4KB_READ_LATENCY_MSB (50000)
-#define NAND_4KB_READ_LATENCY_CSB (50000)
-#define NAND_READ_LATENCY_LSB (58000)
-#define NAND_READ_LATENCY_MSB (58000)
-#define NAND_READ_LATENCY_CSB (58000)
-#define NAND_PROG_LATENCY (561000)
-#define NAND_ERASE_LATENCY (0)
-
-#define FW_4KB_READ_LATENCY (20000)
-#define FW_READ_LATENCY (13000)
-#define FW_WBUF_LATENCY0 (5600)
-#define FW_WBUF_LATENCY1 (600)
-#define FW_CH_XFER_LATENCY (0)
-#define OP_AREA_PERCENT (0)
-
-#define ZONE_WB_SIZE (10 * ONESHOT_PAGE_SIZE)
-#define GLOBAL_WB_SIZE (0)
-#define WRITE_EARLY_COMPLETION 1
-
-/* Don't modify followings. BLK_SIZE is caculated from ZONE_SIZE and DIES_PER_ZONE */
-#define BLKS_PER_PLN 0 /* BLK_SIZE should not be 0 */
-#define BLK_SIZE (ZONE_SIZE / DIES_PER_ZONE)
-static_assert((ZONE_SIZE % DIES_PER_ZONE) == 0);
-
-/* For ZRWA */
-#define MAX_ZRWA_ZONES (0)
-#define ZRWAFG_SIZE (0)
-#define ZRWA_SIZE (0)
-#define ZRWA_BUFFER_SIZE (0)
-
-#define LBA_BITS (9)
-#define LBA_SIZE (1 << LBA_BITS)
-#endif
-///////////////////////////////////////////////////////////////////////////
-
-static const uint32_t ns_ssd_type[] = { NS_SSD_TYPE_0, NS_SSD_TYPE_1 };
-static const uint64_t ns_capacity[] = { NS_CAPACITY_0, NS_CAPACITY_1 };
-
-#define NS_SSD_TYPE(ns) (ns_ssd_type[ns])
-#define NS_CAPACITY(ns) (ns_capacity[ns])
+#define NS_CAPACITY(ns) ((uint64_t)((ns) == 0 ? NS_CAPACITY_0 : NS_CAPACITY_1))
 
 /* Still only support NR_NAMESPACES <= 2 */
 static_assert(NR_NAMESPACES <= 2);
-
-#define SUPPORTED_SSD_TYPE(type) \
-	(NS_SSD_TYPE_0 == SSD_TYPE_##type || NS_SSD_TYPE_1 == SSD_TYPE_##type)
 
 #endif

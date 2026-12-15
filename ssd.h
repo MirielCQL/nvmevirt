@@ -7,20 +7,7 @@
 #include "pqueue/pqueue.h"
 #include "ssd_config.h"
 #include "channel_model.h"
-/*
-    Default malloc size (when sector size is 512B)
-    Channel = 40 * 8 = 320
-    LUN     = 40 * 8 = 320
-    Plane   = 16 * 1 = 16
-    Block   = 32 * 256 = 8192
-    Page    = 16 * 256 = 4096
-    Sector  = 4 * 8 = 32
-
-    Line    = 40 * 256 = 10240
-    maptbl  = 8 * 4194304 = 33554432
-    rmap    = 8 * 4194304 = 33554432
-*/
-
+#include "latency.h"
 #define INVALID_PPA (~(0ULL))
 #define INVALID_LPN (~(0ULL))
 #define UNMAPPED_PPA (~(0ULL))
@@ -38,10 +25,6 @@ enum {
 };
 
 enum {
-	SEC_FREE = 0,
-	SEC_INVALID = 1,
-	SEC_VALID = 2,
-
 	PG_FREE = 0,
 	PG_INVALID = 1,
 	PG_VALID = 2
@@ -80,10 +63,7 @@ struct ppa {
 	};
 };
 
-typedef int nand_sec_status_t;
-
 struct nand_page {
-	nand_sec_status_t *sec;
 	int nsecs;
 	int status;
 };
@@ -94,12 +74,10 @@ struct nand_block {
 	int ipc; /* invalid page count */
 	int vpc; /* valid page count */
 	int erase_cnt;
-	int wp; /* current write pointer */
 };
 
 struct nand_plane {
 	struct nand_block *blk;
-	uint64_t next_pln_avail_time;
 	int nblks;
 };
 
@@ -107,14 +85,11 @@ struct nand_lun {
 	struct nand_plane *pl;
 	int npls;
 	uint64_t next_lun_avail_time;
-	bool busy;
-	uint64_t gc_endtime;
 };
 
 struct ssd_channel {
 	struct nand_lun *lun;
 	int nluns;
-	uint64_t gc_endtime;
 	struct channel_model *perf_model;
 };
 
@@ -129,6 +104,7 @@ struct nand_cmd {
 	uint64_t stime; /* Coperd: request arrival time */
 	bool interleave_pci_dma;
 	struct ppa *ppa;
+	struct nvmev_latency_sample *latency; /* Optional owner; never retained. */
 };
 
 struct buffer {
@@ -136,6 +112,8 @@ struct buffer {
 	size_t remaining;
 	spinlock_t lock;
 };
+
+struct ssd_buffered_program;
 
 /*
 pg (page): Mapping unit (4KB)
@@ -215,6 +193,9 @@ struct ssd {
 	struct ssd_channel *ch;
 	struct ssd_pcie *pcie;
 	struct buffer *write_buffer;
+	struct ssd_buffered_program *buffered_programs;
+	u64 buffer_read_pages, data_read_commands, metadata_read_commands, gc_read_commands;
+	u64 data_padding_bytes;
 	unsigned int cpu_nr_dispatcher;
 };
 
@@ -253,19 +234,22 @@ static inline uint32_t get_cell(struct ssd *ssd, struct ppa *ppa)
 	return (ppa->g.pg / spp->pgs_per_flashpg) % (spp->cell_mode);
 }
 
-void ssd_init_params(struct ssdparams *spp, uint64_t capacity, uint32_t nparts);
-void ssd_init(struct ssd *ssd, struct ssdparams *spp, uint32_t cpu_nr_dispatcher);
+int ssd_init_params(struct ssdparams *spp, uint64_t capacity, uint32_t nparts);
+int ssd_init(struct ssd *ssd, struct ssdparams *spp, uint32_t cpu_nr_dispatcher);
 void ssd_remove(struct ssd *ssd);
 
 uint64_t ssd_advance_nand(struct ssd *ssd, struct nand_cmd *ncmd);
-uint64_t ssd_advance_pcie(struct ssd *ssd, uint64_t request_time, uint64_t length);
-uint64_t ssd_advance_write_buffer(struct ssd *ssd, uint64_t request_time, uint64_t length);
+uint64_t ssd_advance_pcie(struct ssd *ssd, uint64_t request_time, uint64_t length,
+			struct nvmev_latency_sample *latency);
+uint64_t ssd_advance_write_buffer(struct ssd *ssd, uint64_t request_time, uint64_t length,
+				struct nvmev_latency_sample *latency);
+void ssd_record_buffered_program(struct ssd *ssd, struct ppa p, u64 data_ready, u64 done);
+u64 ssd_buffer_read_start(struct ssd *ssd, struct ppa p, u64 ready, u64 pending_ready);
+u64 ssd_advance_buffer_read(struct ssd *ssd, u64 start, struct nvmev_latency_sample *latency);
 uint64_t ssd_next_idle_time(struct ssd *ssd);
 
 void buffer_init(struct buffer *buf, size_t size);
 uint32_t buffer_allocate(struct buffer *buf, size_t size);
 bool buffer_release(struct buffer *buf, size_t size);
-void buffer_refill(struct buffer *buf);
 
-void adjust_ftl_latency(int target, int lat);
 #endif

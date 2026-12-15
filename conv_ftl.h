@@ -9,7 +9,6 @@
 #include "ssd.h"
 
 struct convparams {
-	uint32_t gc_thres_lines;
 	uint32_t gc_thres_lines_high;
 	bool enable_gc_delay;
 
@@ -51,28 +50,33 @@ struct line_mgmt {
 };
 
 struct write_flow_control {
-	uint32_t write_credits;
+	int64_t write_credits;
 	uint32_t credits_to_refill;
+};
+
+struct conv_pending_write {
+	struct ppa first;
+	uint32_t pages;
+	uint64_t ready;
 };
 
 struct conv_ftl {
 	struct ssd *ssd;
+	uint32_t partition_id; /* zero-based index within the namespace */
+	uint64_t gc_count; /* successful victim selections, starting at 1 */
 
 	struct convparams cp;
 	struct ppa *maptbl; /* page level mapping table */
 	uint64_t *rmap; /* reverse mapptbl, assume it's stored in OOB */
 	struct write_pointer wp;
 	struct write_pointer gc_wp;
+	struct conv_pending_write pending;
 	struct line_mgmt lm;
 	struct write_flow_control wfc;
 };
 
-void conv_init_namespace(struct nvmev_ns *ns, uint32_t id, uint64_t size, void *mapped_addr,
-			 uint32_t cpu_nr_dispatcher);
-
-void conv_remove_namespace(struct nvmev_ns *ns);
-
-bool conv_proc_nvme_io_cmd(struct nvmev_ns *ns, struct nvmev_request *req,
-			   struct nvmev_result *ret);
+struct nvmev_ftl_ops;
+extern const struct nvmev_ftl_ops nvmev_conv_ops;
+void conv_gc_log_init(void);
 
 #endif

@@ -8,6 +8,7 @@
 #include <asm/apic.h>
 
 #include "nvme.h"
+#include "latency.h"
 
 #define CONFIG_NVMEV_IO_WORKER_BY_SQ
 #undef CONFIG_NVMEV_FAST_X86_IRQ_HANDLING
@@ -53,7 +54,6 @@
 #define NVMEV_DEBUG_VERBOSE(string, args...)
 #endif
 
-
 #define NR_MAX_IO_QUEUE 72
 #define NR_MAX_PARALLEL_IO 16384
 
@@ -82,6 +82,8 @@
 #define ASSERT(X)
 
 #include "ssd_config.h"
+#include "read_hits.h"
+#include "gc_log.h"
 
 struct nvmev_sq_stat {
 	unsigned int nr_dispatched;
@@ -157,16 +159,6 @@ struct nvmev_config {
 	unsigned int nr_io_workers;
 	unsigned int cpu_nr_io_workers[32];
 
-	/* TODO Refactoring storage configurations */
-	unsigned int nr_io_units;
-	unsigned int io_unit_shift; // 2^
-
-	unsigned int read_delay; // ns
-	unsigned int read_time; // ns
-	unsigned int read_trailing; // ns
-	unsigned int write_delay; // ns
-	unsigned int write_time; // ns
-	unsigned int write_trailing; // ns
 };
 
 struct nvmev_io_work {
@@ -183,6 +175,10 @@ struct nvmev_io_work {
 	unsigned long long nsecs_copy_start;
 	unsigned long long nsecs_copy_done;
 	unsigned long long nsecs_cq_filled;
+	struct nvmev_latency_sample latency;
+	struct nvmev_read_hits read_hits;
+	struct nvmev_gc_request gc;
+	bool latency_worker_started;
 
 	bool is_copied;
 	bool is_completed;
@@ -201,6 +197,7 @@ struct nvmev_io_work {
 struct nvmev_io_worker {
 	struct nvmev_io_work *work_queue;
 
+	unsigned int free_count; /* dispatcher-owned free entry count */
 	unsigned int free_seq; /* free io req head index */
 	unsigned int free_seq_end; /* free io req tail index */
 	unsigned int io_seq; /* io req head index */
@@ -254,13 +251,9 @@ struct nvmev_dev {
 	unsigned int mdts;
 
 	struct proc_dir_entry *proc_root;
-	struct proc_dir_entry *proc_read_times;
-	struct proc_dir_entry *proc_write_times;
-	struct proc_dir_entry *proc_io_units;
 	struct proc_dir_entry *proc_stat;
 	struct proc_dir_entry *proc_debug;
 
-	unsigned long long *io_unit_stat;
 };
 
 struct nvmev_request {
@@ -272,7 +265,20 @@ struct nvmev_request {
 struct nvmev_result {
 	uint32_t status;
 	uint64_t nsecs_target;
-	uint64_t result;   /* for Zone Append: allocated SLBA */
+	uint64_t result;   /* command-specific completion result */
+	struct nvmev_latency_sample latency;
+	struct nvmev_read_hits read_hits;
+};
+
+struct nvmev_ftl_ops;
+
+struct nvmev_lpn_access {
+	u64 nr_lpns;
+	u32 *reads;
+	u32 *writes;
+	bool read_overflow;
+	bool write_overflow;
+	struct proc_dir_entry *proc;
 };
 
 struct nvmev_ns {
@@ -281,19 +287,12 @@ struct nvmev_ns {
 	uint64_t size;
 	void *mapped;
 
-	/*conv ftl or zns or kv*/
+	/* Opaque namespace context owned by the bound FTL implementation. */
 	uint32_t nr_parts; // partitions
-	void *ftls; // ftl instances. one ftl per partition
+	void *ftls;
+	const struct nvmev_ftl_ops *ftl_ops;
+	struct nvmev_lpn_access lpn_access;
 
-	/*io command handler*/
-	bool (*proc_io_cmd)(struct nvmev_ns *ns, struct nvmev_request *req,
-			    struct nvmev_result *ret);
-
-	/*specific CSS io command identifier*/
-	bool (*identify_io_cmd)(struct nvmev_ns *ns, struct nvme_command cmd);
-	/*specific CSS io command processor*/
-	unsigned int (*perform_io_cmd)(struct nvmev_ns *ns, struct nvme_command *cmd,
-				       uint32_t *status);
 };
 
 // VDEV Init, Final Function
@@ -314,7 +313,7 @@ void nvmev_proc_admin_cq(int new_db, int old_db);
 struct buffer;
 void schedule_internal_operation(int sqid, unsigned long long nsecs_target,
 				struct buffer *write_buffer, size_t buffs_to_release);
-void NVMEV_IO_WORKER_INIT(struct nvmev_dev *nvmev_vdev);
+int NVMEV_IO_WORKER_INIT(struct nvmev_dev *nvmev_vdev);
 void NVMEV_IO_WORKER_FINAL(struct nvmev_dev *nvmev_vdev);
 int nvmev_proc_io_sq(int qid, int new_db, int old_db);
 void nvmev_proc_io_cq(int qid, int new_db, int old_db);

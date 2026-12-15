@@ -146,7 +146,7 @@ static void result(const char *err, unsigned int n, dma_addr_t src_addr, dma_add
 		 current->comm, n, err, src_addr, dst_addr, len, data);
 }
 
-int ioat_dma_submit(dma_addr_t src_addr, dma_addr_t dst_addr, unsigned int size)
+static int __ioat_dma_submit(dma_addr_t src_addr, dma_addr_t dst_addr, unsigned int size)
 {
 	struct ioat_dma_thread *thread = &dma_thread;
 	struct ioat_dma_done	*done = &thread->test_done;
@@ -158,7 +158,6 @@ int ioat_dma_submit(dma_addr_t src_addr, dma_addr_t dst_addr, unsigned int size)
 	enum dma_status status;
 	enum dma_ctrl_flags flags = DMA_CTRL_ACK; /* Always use polled mode */
 	int ret;
-	int i;
 	struct dma_async_tx_descriptor *tx = NULL;
 
 	set_freezable();
@@ -235,6 +234,19 @@ out:
 	if (ret)
 		dmaengine_terminate_sync(chan);
 
+	return ret;
+}
+
+/* All I/O workers share one IOAT channel and its completion state. */
+static DEFINE_MUTEX(ioat_submit_lock);
+
+int ioat_dma_submit(dma_addr_t src_addr, dma_addr_t dst_addr, unsigned int size)
+{
+	int ret;
+
+	mutex_lock(&ioat_submit_lock);
+	ret = __ioat_dma_submit(src_addr, dst_addr, size);
+	mutex_unlock(&ioat_submit_lock);
 	return ret;
 }
 

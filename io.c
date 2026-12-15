@@ -5,15 +5,13 @@
 #include <linux/ktime.h>
 #include <linux/highmem.h>
 #include <linux/sched/clock.h>
+#include <linux/slab.h>
 
 #include "nvmev.h"
 #include "dma.h"
 
-#if (SUPPORTED_SSD_TYPE(CONV) || SUPPORTED_SSD_TYPE(ZNS))
 #include "ssd.h"
-#else
-struct buffer;
-#endif
+#include "ftl.h"
 
 #undef PERF_DEBUG
 
@@ -38,211 +36,147 @@ static inline unsigned long long __get_wallclock(void)
 
 static inline size_t __cmd_io_offset(struct nvme_rw_command *cmd)
 {
-	return (cmd->slba) << LBA_BITS;
+	return le64_to_cpu(cmd->slba) << LBA_BITS;
 }
 
 static inline size_t __cmd_io_size(struct nvme_rw_command *cmd)
 {
-	return (cmd->length + 1) << LBA_BITS;
+	return ((size_t)le16_to_cpu(cmd->length) + 1) << LBA_BITS;
 }
 
-static unsigned int __do_perform_io(int sqid, int sq_entry)
+/* MDTS limits a request to 64 pages; PRP1 may add one unaligned page. */
+#define NVMEV_MAX_PRPS ((1U << MDTS) + 1)
+
+static void *__map_prp_page(u64 paddr, bool *remapped)
+{
+	*remapped = !pfn_valid(PRP_PFN(paddr));
+	if (*remapped)
+		return memremap(paddr & PAGE_MASK, PAGE_SIZE, MEMREMAP_WT);
+	return kmap_local_page(pfn_to_page(PRP_PFN(paddr)));
+}
+
+static void __unmap_prp_page(void *base, bool remapped)
+{
+	if (remapped)
+		memunmap(base);
+	else
+		kunmap_local(base);
+}
+
+/* Resolve PRP1, a direct PRP2, or a (possibly chained) PRP list. */
+static int __collect_rw_prps(struct nvme_rw_command *cmd, u64 *prps)
+{
+	size_t remaining = __cmd_io_size(cmd);
+	u64 paddr = le64_to_cpu(cmd->prp1);
+	u64 list_addr = le64_to_cpu(cmd->prp2);
+	void *list_base = NULL;
+	bool remapped = false;
+	size_t list_offset;
+	int count = 0;
+
+	if (!paddr || (paddr & 3))
+		return -EINVAL;
+	prps[count++] = paddr;
+	remaining -= min_t(size_t, remaining, PAGE_SIZE - (paddr & PAGE_OFFSET_MASK));
+	if (!remaining)
+		return count;
+
+	if (remaining <= PAGE_SIZE) {
+		if (!list_addr || (list_addr & PAGE_OFFSET_MASK))
+			return -EINVAL;
+		prps[count++] = list_addr;
+		return count;
+	}
+
+	if (!list_addr || (list_addr & (sizeof(__le64) - 1)))
+		return -EINVAL;
+	list_offset = list_addr & PAGE_OFFSET_MASK;
+	list_base = __map_prp_page(list_addr, &remapped);
+	if (!list_base)
+		return -ENOMEM;
+
+	while (remaining) {
+		paddr = le64_to_cpu(*(__le64 *)(list_base + list_offset));
+		if (!paddr || (paddr & PAGE_OFFSET_MASK))
+			goto invalid;
+
+		/* The final list entry links to another page if data remains. */
+		if (list_offset == PAGE_SIZE - sizeof(__le64) && remaining > PAGE_SIZE) {
+			__unmap_prp_page(list_base, remapped);
+			list_base = __map_prp_page(paddr, &remapped);
+			if (!list_base)
+				return -ENOMEM;
+			list_offset = 0;
+			continue;
+		}
+
+		if (count >= NVMEV_MAX_PRPS)
+			goto invalid;
+		prps[count++] = paddr;
+		remaining -= min_t(size_t, remaining, PAGE_SIZE);
+		list_offset += sizeof(__le64);
+	}
+
+	__unmap_prp_page(list_base, remapped);
+	return count;
+
+invalid:
+	__unmap_prp_page(list_base, remapped);
+	return -EINVAL;
+}
+
+static u32 __do_perform_io(int sqid, int sq_entry)
 {
 	struct nvmev_submission_queue *sq = nvmev_vdev->sqes[sqid];
 	struct nvme_rw_command *cmd = &sq_entry(sq_entry).rw;
-	size_t offset;
-	size_t length, remaining;
-	int prp_offs = 0;
-	int prp2_offs = 0;
-	u64 paddr;
-	u64 *paddr_list = NULL;
-	size_t nsid = cmd->nsid - 1; // 0-based
-	bool is_paddr_memremap = false;
+	struct nvmev_ns *ns = &nvmev_vdev->ns[le32_to_cpu(cmd->nsid) - 1];
+	u64 prps[NVMEV_MAX_PRPS];
+	size_t offset = __cmd_io_offset(cmd);
+	size_t remaining = __cmd_io_size(cmd);
+	int count = __collect_rw_prps(cmd, prps);
+	int i = 0;
 
-	offset = __cmd_io_offset(cmd);
-	length = __cmd_io_size(cmd);
-	remaining = length;
+	if (count < 0)
+		return count == -EINVAL ? NVME_SC_INVALID_FIELD : NVME_SC_DATA_XFER_ERROR;
 
-	while (remaining) {
-		size_t io_size;
-		void *vaddr;
-		size_t mem_offs = 0;
-		bool is_vaddr_memremap = false;
+	while (remaining && i < count) {
+		u64 paddr = prps[i++];
+		size_t mem_offset = paddr & PAGE_OFFSET_MASK;
+		size_t io_size = min_t(size_t, remaining, PAGE_SIZE - mem_offset);
 
-		prp_offs++;
-		if (prp_offs == 1) {
-			paddr = cmd->prp1;
-		} else if (prp_offs == 2) {
-			paddr = cmd->prp2;
-			if (remaining > PAGE_SIZE) {
-				if (pfn_valid(paddr >> PAGE_SHIFT)) {
-					paddr_list = kmap_atomic_pfn(PRP_PFN(paddr)) +
-						(paddr & PAGE_OFFSET_MASK);
-				} else {
-					paddr_list = memremap(paddr, PAGE_SIZE, MEMREMAP_WT);
-					paddr_list += (paddr & PAGE_OFFSET_MASK);
-					is_paddr_memremap = true;
-				}
-				paddr = paddr_list[prp2_offs++];
+		if (io_using_dma) {
+			dma_addr_t storage_addr = nvmev_vdev->config.storage_start +
+				(ns->mapped - nvmev_vdev->storage_mapped) + offset;
+			int error;
+
+			/* Keep the existing DMA coalescing of physically contiguous pages. */
+			while (i < count && io_size < remaining && prps[i] == paddr + io_size) {
+				io_size += min_t(size_t, remaining - io_size, PAGE_SIZE);
+				i++;
 			}
-		} else {
-			paddr = paddr_list[prp2_offs++];
-		}
-
-		if (pfn_valid(paddr >> PAGE_SHIFT)) {
-			vaddr = kmap_atomic_pfn(PRP_PFN(paddr));
-		} else {
-			vaddr = memremap(paddr, PAGE_SIZE, MEMREMAP_WT);
-			is_vaddr_memremap = true;
-		}
-
-		io_size = min_t(size_t, remaining, PAGE_SIZE);
-
-		if (paddr & PAGE_OFFSET_MASK) {
-			mem_offs = paddr & PAGE_OFFSET_MASK;
-			if (io_size + mem_offs > PAGE_SIZE)
-				io_size = PAGE_SIZE - mem_offs;
-		}
-
-		if (cmd->opcode == nvme_cmd_write ||
-		    cmd->opcode == nvme_cmd_zone_append) {
-			memcpy(nvmev_vdev->ns[nsid].mapped + offset, vaddr + mem_offs, io_size);
-		} else if (cmd->opcode == nvme_cmd_read) {
-			memcpy(vaddr + mem_offs, nvmev_vdev->ns[nsid].mapped + offset, io_size);
-		}
-
-		if (vaddr != NULL && !is_vaddr_memremap) {
-			kunmap_atomic(vaddr);
-			vaddr = NULL;
-		} else if (vaddr != NULL && is_vaddr_memremap) {
-			memunmap(vaddr);
-			vaddr = NULL;
-			is_vaddr_memremap = false;
-		}
-
-		remaining -= io_size;
-		offset += io_size;
-	}
-
-	if (paddr_list) {
-		if (!is_paddr_memremap) 
-			kunmap_atomic(paddr_list);
-		else if (is_paddr_memremap) 
-			memunmap(paddr_list);
-	}
-	paddr_list = NULL;
-
-	return length;
-}
-
-static u64 paddr_list[513] = {
-	0,
-}; // Not using index 0 to make max index == num_prp
-static unsigned int __do_perform_io_using_dma(int sqid, int sq_entry)
-{
-	struct nvmev_submission_queue *sq = nvmev_vdev->sqes[sqid];
-	struct nvme_rw_command *cmd = &sq_entry(sq_entry).rw;
-	size_t offset;
-	size_t length, remaining;
-	int prp_offs = 0;
-	int prp2_offs = 0;
-	int num_prps = 0;
-	u64 paddr;
-	u64 *tmp_paddr_list = NULL;
-	size_t io_size;
-	size_t mem_offs = 0;
-	bool is_memremap = false;
-
-	offset = __cmd_io_offset(cmd);
-	length = __cmd_io_size(cmd);
-	remaining = length;
-
-	memset(paddr_list, 0, sizeof(paddr_list));
-	/* Loop to get the PRP list */
-	while (remaining) {
-		io_size = 0;
-
-		prp_offs++;
-		if (prp_offs == 1) {
-			paddr_list[prp_offs] = cmd->prp1;
-		} else if (prp_offs == 2) {
-			paddr_list[prp_offs] = cmd->prp2;
-			if (remaining > PAGE_SIZE) {
-				if (pfn_valid(paddr_list[prp_offs] >> PAGE_SHIFT)) {
- 					tmp_paddr_list = kmap_atomic_pfn(PRP_PFN(paddr_list[prp_offs])) + 
-							(paddr_list[prp_offs] & PAGE_OFFSET_MASK);
- 				} else {
- 					tmp_paddr_list = memremap(paddr_list[prp_offs], PAGE_SIZE, MEMREMAP_WT);
- 					tmp_paddr_list += (paddr_list[prp_offs] & PAGE_OFFSET_MASK);
- 					is_memremap = true;
- 				}
-				paddr_list[prp_offs] = tmp_paddr_list[prp2_offs++];
-			}
-		} else {
-			paddr_list[prp_offs] = tmp_paddr_list[prp2_offs++];
-		}
-
-		io_size = min_t(size_t, remaining, PAGE_SIZE);
-
-		if (paddr_list[prp_offs] & PAGE_OFFSET_MASK) {
-			mem_offs = paddr_list[prp_offs] & PAGE_OFFSET_MASK;
-			if (io_size + mem_offs > PAGE_SIZE)
-				io_size = PAGE_SIZE - mem_offs;
-		}
-
-		remaining -= io_size;
-	}
-	num_prps = prp_offs;
-
-	if (tmp_paddr_list != NULL && !is_memremap) {
- 		kunmap_atomic(tmp_paddr_list);
- 	} else if (tmp_paddr_list != NULL && is_memremap) {
- 		memunmap(tmp_paddr_list);
- 		is_memremap = false;
- 	}
-
-	remaining = length;
-	prp_offs = 1;
-
-	/* Loop for data transfer */
-	while (remaining) {
-		size_t page_size;
-		mem_offs = 0;
-		io_size = 0;
-		page_size = 0;
-
-		paddr = paddr_list[prp_offs];
-		page_size = min_t(size_t, remaining, PAGE_SIZE);
-
-		/* For non-page aligned paddr, it will never be between continuous PRP list (Always first paddr)  */
-		if (paddr & PAGE_OFFSET_MASK) {
-			mem_offs = paddr & PAGE_OFFSET_MASK;
-			if (page_size + mem_offs > PAGE_SIZE) {
-				page_size = PAGE_SIZE - mem_offs;
-			}
-		}
-
-		for (prp_offs++; prp_offs <= num_prps; prp_offs++) {
-			if (paddr_list[prp_offs] == paddr_list[prp_offs - 1] + PAGE_SIZE)
-				page_size += PAGE_SIZE;
+			if (cmd->opcode == nvme_cmd_write)
+				error = ioat_dma_submit(paddr, storage_addr, io_size);
 			else
-				break;
+				error = ioat_dma_submit(storage_addr, paddr, io_size);
+			if (error)
+				return NVME_SC_DATA_XFER_ERROR;
+		} else {
+			bool remapped;
+			void *base = __map_prp_page(paddr, &remapped);
+
+			if (!base)
+				return NVME_SC_DATA_XFER_ERROR;
+			if (cmd->opcode == nvme_cmd_write)
+				memcpy(ns->mapped + offset, base + mem_offset, io_size);
+			else
+				memcpy(base + mem_offset, ns->mapped + offset, io_size);
+			__unmap_prp_page(base, remapped);
 		}
-
-		io_size = min_t(size_t, remaining, page_size);
-
-		if (cmd->opcode == nvme_cmd_write ||
-		    cmd->opcode == nvme_cmd_zone_append) {
-			ioat_dma_submit(paddr, nvmev_vdev->config.storage_start + offset, io_size);
-		} else if (cmd->opcode == nvme_cmd_read) {
-			ioat_dma_submit(nvmev_vdev->config.storage_start + offset, paddr, io_size);
-		}
-
 		remaining -= io_size;
 		offset += io_size;
 	}
 
-	return length;
+	return remaining ? NVME_SC_DATA_XFER_ERROR : NVME_SC_SUCCESS;
 }
 
 static void __insert_req_sorted(unsigned int entry, struct nvmev_io_worker *worker,
@@ -298,7 +232,7 @@ static struct nvmev_io_worker *__allocate_work_queue_entry(int sqid, unsigned in
 	unsigned int e = worker->free_seq;
 	struct nvmev_io_work *w = worker->work_queue + e;
 
-	if (w->next >= NR_MAX_PARALLEL_IO) {
+	if (worker->free_count <= 1 || w->next >= NR_MAX_PARALLEL_IO) {
 		WARN_ON_ONCE("IO queue is almost full");
 		return NULL;
 	}
@@ -308,6 +242,7 @@ static struct nvmev_io_worker *__allocate_work_queue_entry(int sqid, unsigned in
 	nvmev_vdev->io_worker_turn = io_worker_turn;
 
 	worker->free_seq = w->next;
+	worker->free_count--;
 	BUG_ON(worker->free_seq >= NR_MAX_PARALLEL_IO);
 	*entry = e;
 
@@ -323,8 +258,8 @@ static void __enqueue_io_req(int sqid, int cqid, int sq_entry, unsigned long lon
 	unsigned int entry;
 
 	worker = __allocate_work_queue_entry(sqid, &entry);
-	if (!worker)
-		return;
+	/* The dispatcher reserves enough entries before advancing the FTL. */
+	NVMEV_ASSERT(worker);
 
 	w = worker->work_queue + entry;
 
@@ -338,13 +273,28 @@ static void __enqueue_io_req(int sqid, int cqid, int sq_entry, unsigned long lon
 	w->sq_entry = sq_entry;
 	w->command_id = sq_entry(sq_entry).common.command_id;
 	w->nsecs_start = nsecs_start;
-	w->nsecs_enqueue = local_clock();
+	nvmev_latency_begin(nsecs_start);
+	w->nsecs_enqueue = __get_wallclock();
+	w->nsecs_copy_start = 0;
+	w->nsecs_copy_done = 0;
+	w->nsecs_cq_filled = 0;
+	nvmev_gc_enqueue(&w->gc);
+	w->latency = ret->latency;
+	w->read_hits = ret->read_hits;
+	/* Count accepted host commands once; failed dispatch attempts never enqueue. */
+	if (sq_entry(sq_entry).common.opcode == nvme_cmd_read)
+		nvmev_latency_count(&w->latency, LAT_HOST_READ_COUNT);
+	else if (sq_entry(sq_entry).common.opcode == nvme_cmd_write)
+		nvmev_latency_count(&w->latency, LAT_HOST_WRITE_COUNT);
+	w->latency_worker_started = false;
 	w->nsecs_target = ret->nsecs_target;
 	w->status = ret->status;
 	w->result0 = (unsigned int)(ret->result & 0xFFFFFFFF);
 	w->result1 = (unsigned int)(ret->result >> 32);
 	w->is_completed = false;
-	w->is_copied = false;
+	w->is_copied = ret->status != NVME_SC_SUCCESS ||
+		(sq_entry(sq_entry).common.opcode != nvme_cmd_read &&
+		 sq_entry(sq_entry).common.opcode != nvme_cmd_write);
 	w->prev = -1;
 	w->next = -1;
 
@@ -362,8 +312,8 @@ void schedule_internal_operation(int sqid, unsigned long long nsecs_target,
 	unsigned int entry;
 
 	worker = __allocate_work_queue_entry(sqid, &entry);
-	if (!worker)
-		return;
+	/* The dispatcher reserves enough entries before advancing the FTL. */
+	NVMEV_ASSERT(worker);
 
 	w = worker->work_queue + entry;
 
@@ -373,6 +323,11 @@ void schedule_internal_operation(int sqid, unsigned long long nsecs_target,
 	/////////////////////////////////
 	w->sqid = sqid;
 	w->nsecs_start = w->nsecs_enqueue = local_clock();
+	w->nsecs_copy_start = 0;
+	w->nsecs_copy_done = 0;
+	w->nsecs_cq_filled = 0;
+	memset(&w->latency, 0, sizeof(w->latency));
+	w->latency_worker_started = false;
 	w->nsecs_target = nsecs_target;
 	w->is_completed = false;
 	w->is_copied = true;
@@ -432,23 +387,20 @@ static void __reclaim_completed_reqs(void)
 			w->next = first_entry;
 
 			worker->free_seq_end = last_entry;
+			worker->free_count += nr_reclaimed;
 			NVMEV_DEBUG_VERBOSE("%s: %u -- %u, %d\n", __func__,
 					first_entry, last_entry, nr_reclaimed);
 		}
 	}
 }
 
-static size_t __nvmev_proc_io(int sqid, int sq_entry, size_t *io_size)
+static bool __nvmev_proc_io(int sqid, int sq_entry, size_t *io_size)
 {
 	struct nvmev_submission_queue *sq = nvmev_vdev->sqes[sqid];
 	unsigned long long nsecs_start = __get_wallclock();
 	struct nvme_command *cmd = &sq_entry(sq_entry);
-#if (BASE_SSD == KV_PROTOTYPE)
-	uint32_t nsid = 0; // Some KVSSD programs give 0 as nsid for KV IO
-#else
-	uint32_t nsid = cmd->common.nsid - 1;
-#endif
-	struct nvmev_ns *ns = &nvmev_vdev->ns[nsid];
+	uint32_t nsid = le32_to_cpu(cmd->common.nsid) - 1;
+	unsigned int turn, slots = 2;
 
 	struct nvmev_request req = {
 		.cmd = cmd,
@@ -471,9 +423,69 @@ static size_t __nvmev_proc_io(int sqid, int sq_entry, size_t *io_size)
 	static unsigned long long counter = 0;
 #endif
 
-	if (!ns->proc_io_cmd(ns, &req, &ret))
-		return false;
-	*io_size = __cmd_io_size(&sq_entry(sq_entry).rw);
+	if (cmd->common.opcode == nvme_cmd_flush &&
+	    le32_to_cpu(cmd->common.nsid) == 0xffffffffU)
+		slots = nvmev_ftl_work_slots(nvmev_vdev->ns, nvmev_vdev->nr_ns);
+	else if (nsid < nvmev_vdev->nr_ns)
+		slots = nvmev_ftl_work_slots(&nvmev_vdev->ns[nsid], 1);
+
+	/* Reclaim before checking capacity so a full queue can make progress. */
+	__reclaim_completed_reqs();
+	for (turn = 0; turn < nvmev_vdev->config.nr_io_workers; turn++) {
+#ifdef CONFIG_NVMEV_IO_WORKER_BY_SQ
+		if (turn != __get_io_worker(sqid))
+			continue;
+#endif
+		if (nvmev_vdev->io_workers[turn].free_count < slots)
+			return false;
+	}
+
+	nvmev_gc_dispatch(cmd->common.opcode, nsecs_start);
+	*io_size = 0;
+	if (cmd->common.opcode == nvme_cmd_flush &&
+	    le32_to_cpu(cmd->common.nsid) == 0xffffffffU) {
+		/* Flush with the broadcast NSID applies to every namespace. */
+		for (turn = 0; turn < nvmev_vdev->nr_ns; turn++) {
+			struct nvmev_ns *ns = &nvmev_vdev->ns[turn];
+			struct nvmev_result ns_ret = {
+				.nsecs_target = nsecs_start,
+				.status = NVME_SC_SUCCESS,
+			};
+
+			/* Flush has no post-admission retry: earlier namespaces may be drained. */
+			if (!nvmev_ftl_process_io(ns, &req, &ns_ret))
+				ns_ret.status = NVME_SC_INTERNAL;
+			if (ns_ret.status != NVME_SC_SUCCESS && ret.status == NVME_SC_SUCCESS)
+				ret.status = ns_ret.status;
+			ret.nsecs_target = max(ret.nsecs_target, ns_ret.nsecs_target);
+			/* Broadcast Flush waits for the slowest namespace, once per host I/O. */
+			ret.latency.invalid |= ns_ret.latency.invalid;
+			{
+				u32 k;
+
+				for (k = 0; k < LAT_NR_COMPONENTS; k++) {
+					if (k == LAT_FLUSH_WAIT)
+						ret.latency.ns[k] = max(ret.latency.ns[k], ns_ret.latency.ns[k]);
+					else
+						nvmev_latency_add(&ret.latency, k, ns_ret.latency.ns[k]);
+				}
+				for (k = 0; k < LAT_NR_COUNTERS; k++)
+					if (check_add_overflow(ret.latency.counts[k], ns_ret.latency.counts[k],
+							       &ret.latency.counts[k]))
+						ret.latency.invalid = true;
+			}
+		}
+	} else if (nsid >= nvmev_vdev->nr_ns) {
+		ret.status = NVME_SC_INVALID_NS;
+	} else {
+		struct nvmev_ns *ns = &nvmev_vdev->ns[nsid];
+
+		if (!nvmev_ftl_process_io(ns, &req, &ret))
+			return false;
+	}
+	if (ret.status == NVME_SC_SUCCESS &&
+	    (cmd->common.opcode == nvme_cmd_read || cmd->common.opcode == nvme_cmd_write))
+		*io_size = __cmd_io_size(&cmd->rw);
 
 #ifdef PERF_DEBUG
 	prev_clock2 = local_clock();
@@ -600,7 +612,6 @@ static void __fill_cq_result(struct nvmev_io_work *w)
 static int nvmev_io_worker(void *data)
 {
 	struct nvmev_io_worker *worker = (struct nvmev_io_worker *)data;
-	struct nvmev_ns *ns;
 	static unsigned long last_io_time = 0;
 
 #ifdef PERF_DEBUG
@@ -631,33 +642,17 @@ static int nvmev_io_worker(void *data)
 				continue;
 			}
 
-			if (w->is_copied == false) {
-#ifdef PERF_DEBUG
-				w->nsecs_copy_start = local_clock() + delta;
-#endif
-				if (w->is_internal) {
-					;
-				} else if (io_using_dma) {
-					__do_perform_io_using_dma(w->sqid, w->sq_entry);
-				} else {
-#if (BASE_SSD == KV_PROTOTYPE)
-					struct nvmev_submission_queue *sq =
-						nvmev_vdev->sqes[w->sqid];
-					ns = &nvmev_vdev->ns[0];
-					if (ns->identify_io_cmd(ns, sq_entry(w->sq_entry))) {
-						w->result0 = ns->perform_io_cmd(
-							ns, &sq_entry(w->sq_entry), &(w->status));
-					} else {
-						__do_perform_io(w->sqid, w->sq_entry);
-					}
-#else 
-					__do_perform_io(w->sqid, w->sq_entry);
-#endif
-				}
+			if (!w->is_internal && !w->latency_worker_started) {
+				w->nsecs_copy_start = __get_wallclock();
+				/* Flush and error completions have a zero-length copy phase. */
+				w->nsecs_copy_done = w->nsecs_copy_start;
+				w->latency_worker_started = true;
+			}
 
-#ifdef PERF_DEBUG
-				w->nsecs_copy_done = local_clock() + delta;
-#endif
+			if (w->is_copied == false) {
+				w->status = __do_perform_io(w->sqid, w->sq_entry);
+
+				w->nsecs_copy_done = __get_wallclock();
 				w->is_copied = true;
 				last_io_time = jiffies;
 
@@ -667,25 +662,25 @@ static int nvmev_io_worker(void *data)
 
 			if (w->nsecs_target <= curr_nsecs) {
 				if (w->is_internal) {
-#if (SUPPORTED_SSD_TYPE(CONV) || SUPPORTED_SSD_TYPE(ZNS))
 					buffer_release((struct buffer *)w->write_buffer,
 						       w->buffs_to_release);
-#endif
 				} else {
 					__fill_cq_result(w);
+					nvmev_latency_complete(w);
 				}
 
 				NVMEV_DEBUG_VERBOSE("%s: completed %u, %d %d %d\n", worker->thread_name, curr,
 					    w->sqid, w->cqid, w->sq_entry);
 
 #ifdef PERF_DEBUG
-				w->nsecs_cq_filled = local_clock() + delta;
-				trace_printk("%llu %llu %llu %llu %llu %llu\n", w->nsecs_start,
-					     w->nsecs_enqueue - w->nsecs_start,
-					     w->nsecs_copy_start - w->nsecs_start,
-					     w->nsecs_copy_done - w->nsecs_start,
-					     w->nsecs_cq_filled - w->nsecs_start,
-					     w->nsecs_target - w->nsecs_start);
+				if (!w->is_internal) {
+					trace_printk("%llu %llu %llu %llu %llu %llu\n", w->nsecs_start,
+						     w->nsecs_enqueue - w->nsecs_start,
+						     w->nsecs_copy_start - w->nsecs_start,
+						     w->nsecs_copy_done - w->nsecs_start,
+						     w->nsecs_cq_filled - w->nsecs_start,
+						     w->nsecs_target - w->nsecs_start);
+				}
 #endif
 				mb(); /* Reclaimer shall see after here */
 				w->is_completed = true;
@@ -737,19 +732,25 @@ static int nvmev_io_worker(void *data)
 	return 0;
 }
 
-void NVMEV_IO_WORKER_INIT(struct nvmev_dev *nvmev_vdev)
+int NVMEV_IO_WORKER_INIT(struct nvmev_dev *nvmev_vdev)
 {
 	unsigned int i, worker_id;
+	int err = -ENOMEM;
 
 	nvmev_vdev->io_workers =
 		kcalloc(nvmev_vdev->config.nr_io_workers, sizeof(struct nvmev_io_worker), GFP_KERNEL);
+	if (!nvmev_vdev->io_workers)
+		return -ENOMEM;
 	nvmev_vdev->io_worker_turn = 0;
 
 	for (worker_id = 0; worker_id < nvmev_vdev->config.nr_io_workers; worker_id++) {
 		struct nvmev_io_worker *worker = &nvmev_vdev->io_workers[worker_id];
 
+		/* Samples enlarge each slot; avoid high-order contiguous allocations. */
 		worker->work_queue =
-			kzalloc(sizeof(struct nvmev_io_work) * NR_MAX_PARALLEL_IO, GFP_KERNEL);
+			kvcalloc(NR_MAX_PARALLEL_IO, sizeof(struct nvmev_io_work), GFP_KERNEL);
+		if (!worker->work_queue)
+			goto fail;
 		for (i = 0; i < NR_MAX_PARALLEL_IO; i++) {
 			worker->work_queue[i].next = i + 1;
 			worker->work_queue[i].prev = i - 1;
@@ -757,6 +758,7 @@ void NVMEV_IO_WORKER_INIT(struct nvmev_dev *nvmev_vdev)
 		worker->work_queue[NR_MAX_PARALLEL_IO - 1].next = -1;
 		worker->id = worker_id;
 		worker->free_seq = 0;
+		worker->free_count = NR_MAX_PARALLEL_IO;
 		worker->free_seq_end = NR_MAX_PARALLEL_IO - 1;
 		worker->io_seq = -1;
 		worker->io_seq_end = -1;
@@ -764,16 +766,26 @@ void NVMEV_IO_WORKER_INIT(struct nvmev_dev *nvmev_vdev)
 		snprintf(worker->thread_name, sizeof(worker->thread_name), "nvmev_io_worker_%d", worker_id);
 
 		worker->task_struct = kthread_create(nvmev_io_worker, worker, "%s", worker->thread_name);
+		if (IS_ERR(worker->task_struct)) {
+			err = PTR_ERR(worker->task_struct);
+			goto fail;
+		}
 
 		kthread_bind(worker->task_struct, nvmev_vdev->config.cpu_nr_io_workers[worker_id]);
 		wake_up_process(worker->task_struct);
 	}
+	return 0;
+fail:
+	NVMEV_IO_WORKER_FINAL(nvmev_vdev);
+	return err;
 }
 
 void NVMEV_IO_WORKER_FINAL(struct nvmev_dev *nvmev_vdev)
 {
 	unsigned int i;
 
+	if (!nvmev_vdev->io_workers)
+		return;
 	for (i = 0; i < nvmev_vdev->config.nr_io_workers; i++) {
 		struct nvmev_io_worker *worker = &nvmev_vdev->io_workers[i];
 
@@ -781,8 +793,14 @@ void NVMEV_IO_WORKER_FINAL(struct nvmev_dev *nvmev_vdev)
 			kthread_stop(worker->task_struct);
 		}
 
-		kfree(worker->work_queue);
+		if (worker->work_queue) {
+			unsigned int slot;
+			for (slot = 0; slot < NR_MAX_PARALLEL_IO; slot++)
+				nvmev_gc_free(&worker->work_queue[slot].gc.details);
+		}
+		kvfree(worker->work_queue);
 	}
 
 	kfree(nvmev_vdev->io_workers);
+	nvmev_vdev->io_workers = NULL;
 }

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "nvmev.h"
-#include "conv_ftl.h"
-#include "zns_ftl.h"
 
 #define sq_entry(entry_id) \
 	queue->nvme_sq[SQ_ENTRY_TO_PAGE_NUM(entry_id)][SQ_ENTRY_TO_PAGE_OFFSET(entry_id)]
@@ -221,17 +219,9 @@ static void __nvmev_admin_get_log_page(int eid)
 				// [nvme_admin_keep_alive] = cpu_to_le32(NVME_CMD_EFFECTS_CSUPP),
 			},
 			.iocs = {
-#if SUPPORTED_SSD_TYPE(ZNS)
-				/*
-				 * Zone Append is unsupported at the moment, but we fake it so that
-				 * Linux device driver doesn't lock it to R/O.
-				 *
-				 * A zone append command will result in device failure.
-				 */
-				[nvme_cmd_zone_append] = cpu_to_le32(NVME_CMD_EFFECTS_CSUPP),
-				[nvme_cmd_zone_mgmt_send] = cpu_to_le32(NVME_CMD_EFFECTS_CSUPP | NVME_CMD_EFFECTS_LBCC),
-				[nvme_cmd_zone_mgmt_recv] = cpu_to_le32(NVME_CMD_EFFECTS_CSUPP),
-#endif
+				[nvme_cmd_read] = cpu_to_le32(NVME_CMD_EFFECTS_CSUPP),
+				[nvme_cmd_write] = cpu_to_le32(NVME_CMD_EFFECTS_CSUPP | NVME_CMD_EFFECTS_LBCC),
+				[nvme_cmd_flush] = cpu_to_le32(NVME_CMD_EFFECTS_CSUPP),
 			},
 			.resv = { 0, },
 		};
@@ -270,46 +260,19 @@ static void __nvmev_admin_identify_namespace(int eid)
 	struct nvme_identify *cmd = &sq_entry(eid).identify;
 	size_t nsid = cmd->nsid - 1;
 
+	if ((unsigned int)nsid >= nvmev_vdev->nr_ns) {
+		__make_cq_entry(eid, NVME_SC_INVALID_NS);
+		return;
+	}
+
 	ns = prp_address(cmd->prp1);
 	memset(ns, 0x0, PAGE_SIZE);
 
 	ns->lbaf[0].ms = 0;
-	ns->lbaf[0].ds = 9;
+	ns->lbaf[0].ds = LBA_BITS;
 	ns->lbaf[0].rp = NVME_LBAF_RP_GOOD;
-
-	ns->lbaf[1].ms = 8;
-	ns->lbaf[1].ds = 9;
-	ns->lbaf[1].rp = NVME_LBAF_RP_GOOD;
-
-	ns->lbaf[2].ms = 16;
-	ns->lbaf[2].ds = 9;
-	ns->lbaf[2].rp = NVME_LBAF_RP_GOOD;
-
-	ns->lbaf[3].ms = 0;
-	ns->lbaf[3].ds = 12;
-	ns->lbaf[3].rp = NVME_LBAF_RP_BEST;
-
-	ns->lbaf[4].ms = 8;
-	ns->lbaf[4].ds = 12;
-	ns->lbaf[4].rp = NVME_LBAF_RP_BEST;
-
-	ns->lbaf[5].ms = 64;
-	ns->lbaf[5].ds = 12;
-	ns->lbaf[5].rp = NVME_LBAF_RP_BEST;
-
-	ns->lbaf[6].ms = 128;
-	ns->lbaf[6].ds = 12;
-	ns->lbaf[6].rp = NVME_LBAF_RP_BEST;
-
-	if (LBA_BITS == 9) {
-		ns->flbas = 0;
-	} else if (LBA_BITS == 12) {
-		ns->flbas = 3;
-	} else {
-		BUG();
-	}
-
-	ns->nlbaf = 6;
+	ns->flbas = 0;
+	ns->nlbaf = 0;
 	ns->dps = 0;
 
 	ns->nsze = (nvmev_vdev->ns[nsid].size >> ns->lbaf[ns->flbas].ds);
@@ -327,7 +290,7 @@ static void __nvmev_admin_identify_namespaces(int eid)
 	int i;
 
 	ns = prp_address(cmd->prp1);
-	memset(ns, 0x00, PAGE_SIZE * 2);
+	memset(ns, 0x00, PAGE_SIZE);
 
 	for (i = 1; i <= nvmev_vdev->nr_ns; i++) {
 		if (i > cmd->nsid) {
@@ -346,72 +309,18 @@ static void __nvmev_admin_identify_namespace_desc(int eid)
 	struct nvme_id_ns_desc *ns_desc;
 	int nsid = cmd->nsid - 1;
 
+	if ((unsigned int)nsid >= nvmev_vdev->nr_ns) {
+		__make_cq_entry(eid, NVME_SC_INVALID_NS);
+		return;
+	}
+
 	ns_desc = prp_address(cmd->prp1);
 	memset(ns_desc, 0x00, sizeof(*ns_desc));
 
 	ns_desc->nidt = NVME_NIDT_CSI;
 	ns_desc->nidl = 1;
 
-	ns_desc->nid[0] = nvmev_vdev->ns[nsid].csi; // Zoned Name Space Command Set
-
-	__make_cq_entry(eid, NVME_SC_SUCCESS);
-}
-
-static void __nvmev_admin_identify_zns_namespace(int eid)
-{
-	struct nvmev_admin_queue *queue = nvmev_vdev->admin_q;
-	struct nvme_identify *cmd = &sq_entry(eid).identify;
-	struct nvme_id_zns_ns *ns;
-	int nsid = cmd->nsid - 1;
-	struct zns_ftl *zns_ftl = (struct zns_ftl *)nvmev_vdev->ns[nsid].ftls;
-	struct znsparams *zpp = &zns_ftl->zp;
-
-	if (NS_SSD_TYPE(nsid) != SSD_TYPE_ZNS) {
-		__make_cq_entry(eid, NVME_SC_SUCCESS);
-		return;
-	}
-	BUG_ON(nvmev_vdev->ns[nsid].csi != NVME_CSI_ZNS);
-
-	ns = prp_address(cmd->prp1);
-	memset(ns, 0x00, sizeof(*ns));
-
-	ns->zoc = 0; //currently not support variable zone capacity
-	ns->ozcs = 0;
-	ns->mar = zpp->nr_active_zones - 1; // 0-based
-
-	ns->mor = zpp->nr_open_zones - 1; // 0-based
-
-	/* zrwa enabled */
-	if (zpp->nr_zrwa_zones > 0) {
-		ns->ozcs |= OZCS_ZRWA; //Support ZRWA
-
-		ns->numzrwa = zpp->nr_zrwa_zones - 1;
-
-		ns->zrwafg = zpp->zrwafg_size;
-
-		ns->zrwasz = zpp->zrwa_size;
-
-		ns->zrwacap = 0; // explicit zrwa flush
-		ns->zrwacap |= ZRWACAP_EXPFLUSHSUP;
-	}
-	// Zone Size
-	ns->lbaf[0].zsze = BYTE_TO_LBA(zpp->zone_size);
-
-	// Zone Descriptor Extension Size
-	ns->lbaf[0].zdes = 0; // currently not support
-
-	__make_cq_entry(eid, NVME_SC_SUCCESS);
-}
-
-static void __nvmev_admin_identify_zns_ctrl(int eid)
-{
-	struct nvmev_admin_queue *queue = nvmev_vdev->admin_q;
-	struct nvme_identify *cmd = &sq_entry(eid).identify;
-	struct nvme_id_zns_ctrl *res;
-
-	res = prp_address(cmd->prp1);
-
-	res->zasl = 0; // currently not support zone append command
+	ns_desc->nid[0] = nvmev_vdev->ns[nsid].csi; // NVM command set
 
 	__make_cq_entry(eid, NVME_SC_SUCCESS);
 }
@@ -456,12 +365,6 @@ static void __nvmev_admin_identify(int eid)
 		break;
 	case 0x03:
 		__nvmev_admin_identify_namespace_desc(eid);
-		break;
-	case 0x05:
-		__nvmev_admin_identify_zns_namespace(eid);
-		break;
-	case 0x06:
-		__nvmev_admin_identify_zns_ctrl(eid);
 		break;
 	default:
 		__make_cq_entry(eid, NVME_SC_INVALID_OPCODE);

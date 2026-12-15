@@ -2,20 +2,97 @@
 
 #include <linux/vmalloc.h>
 #include <linux/ktime.h>
+#include <linux/mutex.h>
 #include <linux/sched/clock.h>
 
 #include "nvmev.h"
 #include "conv_ftl.h"
+#include "ftl.h"
+#include "nvmev_log.h"
+
+/* Kernel threads do not resolve relative paths against the source directory. */
+#define GC_LOG_PATH "/home/miriel/myFiles/nvmevirt/result/gc.txt"
+
+static DEFINE_MUTEX(gc_log_lock);
+static bool gc_log_initialized;
+
+/* Called once before I/O starts, including runs using another FTL. */
+void conv_gc_log_init(void)
+{
+	int ret;
+
+	mutex_lock(&gc_log_lock);
+	ret = nvmev_log_file_clear(GC_LOG_PATH);
+	gc_log_initialized = !ret;
+	mutex_unlock(&gc_log_lock);
+
+	if (ret)
+		NVMEV_ERROR("Failed to clear GC log %s: %d; retry on first GC\n",
+			    GC_LOG_PATH, ret);
+}
+
+/* One victim line per record; all times use the NAND model's clock, in ns. */
+struct gc_stats {
+	uint64_t valid_pages;
+	uint64_t flash_reads;
+	uint64_t flash_writes;
+	struct ppa start_ppa;
+	uint64_t start_ns;
+	uint64_t end_ns;
+	struct nvmev_latency_sample *latency;
+};
+
+static void record_gc(struct conv_ftl *conv_ftl, const struct gc_stats *stats)
+{
+	int ret;
+
+	/* Retry a failed startup reset on the first record across all partitions. */
+	mutex_lock(&gc_log_lock);
+	if (gc_log_initialized)
+		ret = NVMEV_LOG_FILE(GC_LOG_PATH,
+			"GC, %u, %llu, %llu, %llu, %llu, 0x%016llx, %llu, %llu",
+			conv_ftl->partition_id, conv_ftl->gc_count, stats->valid_pages,
+			stats->flash_reads, stats->flash_writes, stats->start_ppa.ppa,
+			stats->end_ns - stats->start_ns, stats->start_ns);
+	else
+		ret = NVMEV_LOG_FILE_RESET(GC_LOG_PATH,
+			"GC, %u, %llu, %llu, %llu, %llu, 0x%016llx, %llu, %llu",
+			conv_ftl->partition_id, conv_ftl->gc_count, stats->valid_pages,
+			stats->flash_reads, stats->flash_writes, stats->start_ppa.ppa,
+			stats->end_ns - stats->start_ns, stats->start_ns);
+	if (!ret)
+		gc_log_initialized = true;
+	mutex_unlock(&gc_log_lock);
+
+	if (ret)
+		NVMEV_ERROR("Failed to log GC partition=%u count=%llu to %s: %d\n",
+			    conv_ftl->partition_id, conv_ftl->gc_count, GC_LOG_PATH, ret);
+}
+
+static uint64_t gc_advance_nand(struct conv_ftl *conv_ftl, struct nand_cmd *cmd,
+			      struct gc_stats *stats)
+{
+	uint64_t completed;
+
+	/* Charge GC work to its triggering request, without counting another I/O. */
+	cmd->latency = stats->latency;
+	completed = ssd_advance_nand(conv_ftl->ssd, cmd);
+
+	/* Count issued NAND commands, not mapping pages or NAND_NOP placeholders. */
+	if (cmd->cmd == NAND_READ)
+		stats->flash_reads++;
+	else if (cmd->cmd == NAND_WRITE)
+		stats->flash_writes++;
+
+	/* Include erase and destination writes, even on LUNs outside the victim. */
+	stats->end_ns = max(stats->end_ns, completed);
+	return completed;
+}
 
 static inline bool last_pg_in_wordline(struct conv_ftl *conv_ftl, struct ppa *ppa)
 {
 	struct ssdparams *spp = &conv_ftl->ssd->sp;
 	return (ppa->g.pg % spp->pgs_per_oneshotpg) == (spp->pgs_per_oneshotpg - 1);
-}
-
-static bool should_gc(struct conv_ftl *conv_ftl)
-{
-	return (conv_ftl->lm.free_line_cnt <= conv_ftl->cp.gc_thres_lines);
 }
 
 static inline bool should_gc_high(struct conv_ftl *conv_ftl)
@@ -95,28 +172,30 @@ static inline void consume_write_credit(struct conv_ftl *conv_ftl)
 	conv_ftl->wfc.write_credits--;
 }
 
-static void foreground_gc(struct conv_ftl *conv_ftl);
+static void foreground_gc(struct conv_ftl *conv_ftl, struct nvmev_latency_sample *latency);
 
-static inline void check_and_refill_write_credit(struct conv_ftl *conv_ftl)
+static inline void check_and_refill_write_credit(struct conv_ftl *conv_ftl,
+						struct nvmev_latency_sample *latency)
 {
 	struct write_flow_control *wfc = &(conv_ftl->wfc);
 	if (wfc->write_credits <= 0) {
-		foreground_gc(conv_ftl);
+		foreground_gc(conv_ftl, latency);
 
 		wfc->write_credits += wfc->credits_to_refill;
 	}
 }
 
-static void init_lines(struct conv_ftl *conv_ftl)
+static int init_lines(struct conv_ftl *conv_ftl)
 {
 	struct ssdparams *spp = &conv_ftl->ssd->sp;
 	struct line_mgmt *lm = &conv_ftl->lm;
-	struct line *line;
 	int i;
 
 	lm->tt_lines = spp->blks_per_pl;
 	NVMEV_ASSERT(lm->tt_lines == spp->tt_lines);
-	lm->lines = vmalloc(sizeof(struct line) * lm->tt_lines);
+	lm->lines = vmalloc(array_size(sizeof(struct line), lm->tt_lines));
+	if (!lm->lines)
+		return -ENOMEM;
 
 	INIT_LIST_HEAD(&lm->free_line_list);
 	INIT_LIST_HEAD(&lm->full_line_list);
@@ -124,6 +203,9 @@ static void init_lines(struct conv_ftl *conv_ftl)
 	lm->victim_line_pq = pqueue_init(spp->tt_lines, victim_line_cmp_pri, victim_line_get_pri,
 					 victim_line_set_pri, victim_line_get_pos,
 					 victim_line_set_pos);
+
+	if (!lm->victim_line_pq)
+		return -ENOMEM;
 
 	lm->free_line_cnt = 0;
 	for (i = 0; i < lm->tt_lines; i++) {
@@ -143,11 +225,13 @@ static void init_lines(struct conv_ftl *conv_ftl)
 	NVMEV_ASSERT(lm->free_line_cnt == lm->tt_lines);
 	lm->victim_line_cnt = 0;
 	lm->full_line_cnt = 0;
+	return 0;
 }
 
 static void remove_lines(struct conv_ftl *conv_ftl)
 {
-	pqueue_free(conv_ftl->lm.victim_line_pq);
+	if (conv_ftl->lm.victim_line_pq)
+		pqueue_free(conv_ftl->lm.victim_line_pq);
 	vfree(conv_ftl->lm.lines);
 }
 
@@ -297,15 +381,18 @@ static struct ppa get_new_page(struct conv_ftl *conv_ftl, uint32_t io_type)
 	return ppa;
 }
 
-static void init_maptbl(struct conv_ftl *conv_ftl)
+static int init_maptbl(struct conv_ftl *conv_ftl)
 {
-	int i;
+	unsigned long i;
 	struct ssdparams *spp = &conv_ftl->ssd->sp;
 
-	conv_ftl->maptbl = vmalloc(sizeof(struct ppa) * spp->tt_pgs);
+	conv_ftl->maptbl = vmalloc(array_size(sizeof(struct ppa), spp->tt_pgs));
+	if (!conv_ftl->maptbl)
+		return -ENOMEM;
 	for (i = 0; i < spp->tt_pgs; i++) {
 		conv_ftl->maptbl[i].ppa = UNMAPPED_PPA;
 	}
+	return 0;
 }
 
 static void remove_maptbl(struct conv_ftl *conv_ftl)
@@ -313,15 +400,18 @@ static void remove_maptbl(struct conv_ftl *conv_ftl)
 	vfree(conv_ftl->maptbl);
 }
 
-static void init_rmap(struct conv_ftl *conv_ftl)
+static int init_rmap(struct conv_ftl *conv_ftl)
 {
-	int i;
+	unsigned long i;
 	struct ssdparams *spp = &conv_ftl->ssd->sp;
 
-	conv_ftl->rmap = vmalloc(sizeof(uint64_t) * spp->tt_pgs);
+	conv_ftl->rmap = vmalloc(array_size(sizeof(uint64_t), spp->tt_pgs));
+	if (!conv_ftl->rmap)
+		return -ENOMEM;
 	for (i = 0; i < spp->tt_pgs; i++) {
 		conv_ftl->rmap[i] = INVALID_LPN;
 	}
+	return 0;
 }
 
 static void remove_rmap(struct conv_ftl *conv_ftl)
@@ -329,21 +419,27 @@ static void remove_rmap(struct conv_ftl *conv_ftl)
 	vfree(conv_ftl->rmap);
 }
 
-static void conv_init_ftl(struct conv_ftl *conv_ftl, struct convparams *cpp, struct ssd *ssd)
+static int conv_init_ftl(struct conv_ftl *conv_ftl, struct convparams *cpp, struct ssd *ssd,
+			  uint32_t partition_id)
 {
 	/*copy convparams*/
 	conv_ftl->cp = *cpp;
 
 	conv_ftl->ssd = ssd;
+	conv_ftl->partition_id = partition_id;
+	conv_ftl->gc_count = 0;
 
 	/* initialize maptbl */
-	init_maptbl(conv_ftl); // mapping table
+	if (init_maptbl(conv_ftl))
+		return -ENOMEM;
 
 	/* initialize rmap */
-	init_rmap(conv_ftl); // reverse mapping table (?)
+	if (init_rmap(conv_ftl))
+		return -ENOMEM;
 
 	/* initialize all the lines */
-	init_lines(conv_ftl);
+	if (init_lines(conv_ftl))
+		return -ENOMEM;
 
 	/* initialize write pointer, this is how we allocate new pages for writes */
 	prepare_write_pointer(conv_ftl, USER_IO);
@@ -354,7 +450,7 @@ static void conv_init_ftl(struct conv_ftl *conv_ftl, struct convparams *cpp, str
 	NVMEV_INFO("Init FTL instance with %d channels (%ld pages)\n", conv_ftl->ssd->sp.nchs,
 		   conv_ftl->ssd->sp.tt_pgs);
 
-	return;
+	return 0;
 }
 
 static void conv_remove_ftl(struct conv_ftl *conv_ftl)
@@ -367,31 +463,48 @@ static void conv_remove_ftl(struct conv_ftl *conv_ftl)
 static void conv_init_params(struct convparams *cpp)
 {
 	cpp->op_area_pcent = OP_AREA_PERCENT;
-	cpp->gc_thres_lines = 2; /* Need only two lines.(host write, gc)*/
 	cpp->gc_thres_lines_high = 2; /* Need only two lines.(host write, gc)*/
 	cpp->enable_gc_delay = 1;
 	cpp->pba_pcent = (int)((1 + cpp->op_area_pcent) * 100);
 }
 
-void conv_init_namespace(struct nvmev_ns *ns, uint32_t id, uint64_t size, void *mapped_addr,
-			 uint32_t cpu_nr_dispatcher)
+static int conv_init_namespace(struct nvmev_ns *ns,
+			       const struct nvmev_ftl_init_args *args)
 {
+	u64 size = args->physical_size;
+	u32 id = args->id, cpu_nr_dispatcher = args->cpu_nr_dispatcher;
+	void *mapped_addr = args->mapped_addr;
+	int err;
 	struct ssdparams spp;
 	struct convparams cpp;
 	struct conv_ftl *conv_ftls;
 	struct ssd *ssd;
+	uint64_t logical_capacity;
 	uint32_t i;
 	const uint32_t nr_parts = SSD_PARTITIONS;
 
-	ssd_init_params(&spp, size, nr_parts);
+	err = ssd_init_params(&spp, size, nr_parts);
+	if (err || spp.tt_lines < 3)
+		return err ? err : -EINVAL;
 	conv_init_params(&cpp);
 
-	conv_ftls = kmalloc(sizeof(struct conv_ftl) * nr_parts, GFP_KERNEL);
+	conv_ftls = kcalloc(nr_parts, sizeof(*conv_ftls), GFP_KERNEL);
+	if (!conv_ftls)
+		return -ENOMEM;
 
 	for (i = 0; i < nr_parts; i++) {
-		ssd = kmalloc(sizeof(struct ssd), GFP_KERNEL);
-		ssd_init(ssd, &spp, cpu_nr_dispatcher);
-		conv_init_ftl(&conv_ftls[i], &cpp, ssd);
+		ssd = kzalloc(sizeof(*ssd), GFP_KERNEL);
+		conv_ftls[i].ssd = ssd;
+		if (!ssd) {
+			err = -ENOMEM;
+			goto fail;
+		}
+		err = ssd_init(ssd, &spp, cpu_nr_dispatcher);
+		if (err)
+			goto fail;
+		err = conv_init_ftl(&conv_ftls[i], &cpp, ssd, i);
+		if (err)
+			goto fail;
 	}
 
 	/* PCIe, Write buffer are shared by all instances*/
@@ -410,16 +523,37 @@ void conv_init_namespace(struct nvmev_ns *ns, uint32_t id, uint64_t size, void *
 	ns->ftls = (void *)conv_ftls;
 	ns->size = (uint64_t)((size * 100) / cpp.pba_pcent);
 	ns->mapped = mapped_addr;
-	/*register io command handler*/
-	ns->proc_io_cmd = conv_proc_nvme_io_cmd;
-
 	NVMEV_INFO("FTL physical space: %lld, logical space: %lld (physical/logical * 100 = %d)\n",
 		   size, ns->size, cpp.pba_pcent);
 
-	return;
+	/* Match the whole-LBA capacity advertised by Identify Namespace. */
+	logical_capacity = LBA_TO_BYTE(BYTE_TO_LBA(ns->size));
+	NVMEV_INFO("ns %u: Logical capacity excluding OP (bytes,GiB,MiB)=%llu,%llu,%llu\n",
+		   ns->id, logical_capacity, BYTE_TO_GB(logical_capacity),
+		   BYTE_TO_MB(logical_capacity));
+	NVMEV_INFO("ns %u: FTL partitions=%u pages/partition=%lu page-size(bytes)=%d\n",
+		   ns->id, ns->nr_parts, spp.tt_pgs, spp.pgsz);
+	NVMEV_INFO("ns %u: NAND geometry per partition: channels=%d luns/channel=%d "
+		   "planes/lun=%d blocks/plane=%d pages/block=%d\n",
+		   ns->id, spp.nchs, spp.luns_per_ch, spp.pls_per_lun, spp.blks_per_pl,
+		   spp.pgs_per_blk);
+	NVMEV_INFO("ns %u: Write buffer shared by all FTL partitions (bytes,KiB)=%zu,%zu\n",
+		   ns->id, conv_ftls[0].ssd->write_buffer->size,
+		   BYTE_TO_KB(conv_ftls[0].ssd->write_buffer->size));
+
+	return 0;
+fail:
+	/* Sharing happens only after every partition has been initialized. */
+	for (i = 0; i < nr_parts; i++) {
+		conv_remove_ftl(&conv_ftls[i]);
+		ssd_remove(conv_ftls[i].ssd);
+		kfree(conv_ftls[i].ssd);
+	}
+	kfree(conv_ftls);
+	return err;
 }
 
-void conv_remove_namespace(struct nvmev_ns *ns)
+static void conv_remove_namespace(struct nvmev_ns *ns)
 {
 	struct conv_ftl *conv_ftls = (struct conv_ftl *)ns->ftls;
 	const uint32_t nr_parts = SSD_PARTITIONS;
@@ -453,7 +587,6 @@ static inline bool valid_ppa(struct conv_ftl *conv_ftl, struct ppa *ppa)
 	int pl = ppa->g.pl;
 	int blk = ppa->g.blk;
 	int pg = ppa->g.pg;
-	//int sec = ppa->g.sec;
 
 	if (ch < 0 || ch >= spp->nchs)
 		return false;
@@ -484,7 +617,7 @@ static inline struct line *get_line(struct conv_ftl *conv_ftl, struct ppa *ppa)
 	return &(conv_ftl->lm.lines[ppa->g.blk]);
 }
 
-/* update SSD status about one page from PG_VALID -> PG_VALID */
+/* Update one page from PG_VALID to PG_INVALID. */
 static void mark_page_invalid(struct conv_ftl *conv_ftl, struct ppa *ppa)
 {
 	struct ssdparams *spp = &conv_ftl->ssd->sp;
@@ -576,26 +709,9 @@ static void mark_block_free(struct conv_ftl *conv_ftl, struct ppa *ppa)
 	blk->erase_cnt++;
 }
 
-static void gc_read_page(struct conv_ftl *conv_ftl, struct ppa *ppa)
-{
-	struct ssdparams *spp = &conv_ftl->ssd->sp;
-	struct convparams *cpp = &conv_ftl->cp;
-	/* advance conv_ftl status, we don't care about how long it takes */
-	if (cpp->enable_gc_delay) {
-		struct nand_cmd gcr = {
-			.type = GC_IO,
-			.cmd = NAND_READ,
-			.stime = 0,
-			.xfer_size = spp->pgsz,
-			.interleave_pci_dma = false,
-			.ppa = ppa,
-		};
-		ssd_advance_nand(conv_ftl->ssd, &gcr);
-	}
-}
-
 /* move valid page data (already in DRAM) from victim line to a new page */
-static uint64_t gc_write_page(struct conv_ftl *conv_ftl, struct ppa *old_ppa)
+static void gc_write_page(struct conv_ftl *conv_ftl, struct ppa *old_ppa, uint64_t read_done,
+			  struct gc_stats *stats)
 {
 	struct ssdparams *spp = &conv_ftl->ssd->sp;
 	struct convparams *cpp = &conv_ftl->cp;
@@ -610,6 +726,7 @@ static uint64_t gc_write_page(struct conv_ftl *conv_ftl, struct ppa *old_ppa)
 	set_rmap_ent(conv_ftl, lpn, &new_ppa);
 
 	mark_page_valid(conv_ftl, &new_ppa);
+	stats->valid_pages++;
 
 	/* need to advance the write pointer here */
 	advance_write_pointer(conv_ftl, GC_IO);
@@ -618,7 +735,7 @@ static uint64_t gc_write_page(struct conv_ftl *conv_ftl, struct ppa *old_ppa)
 		struct nand_cmd gcw = {
 			.type = GC_IO,
 			.cmd = NAND_NOP,
-			.stime = 0,
+			.stime = read_done,
 			.interleave_pci_dma = false,
 			.ppa = &new_ppa,
 		};
@@ -627,33 +744,18 @@ static uint64_t gc_write_page(struct conv_ftl *conv_ftl, struct ppa *old_ppa)
 			gcw.xfer_size = spp->pgsz * spp->pgs_per_oneshotpg;
 		}
 
-		ssd_advance_nand(conv_ftl->ssd, &gcw);
+		gc_advance_nand(conv_ftl, &gcw, stats);
 	}
 
-	/* advance per-ch gc_endtime as well */
-#if 0
-	new_ch = get_ch(conv_ftl, &new_ppa);
-	new_ch->gc_endtime = new_ch->next_ch_avail_time;
-
-	new_lun = get_lun(conv_ftl, &new_ppa);
-	new_lun->gc_endtime = new_lun->next_lun_avail_time;
-#endif
-
-	return 0;
 }
 
-static struct line *select_victim_line(struct conv_ftl *conv_ftl, bool force)
+static struct line *select_victim_line(struct conv_ftl *conv_ftl)
 {
-	struct ssdparams *spp = &conv_ftl->ssd->sp;
 	struct line_mgmt *lm = &conv_ftl->lm;
 	struct line *victim_line = NULL;
 
 	victim_line = pqueue_peek(lm->victim_line_pq);
 	if (!victim_line) {
-		return NULL;
-	}
-
-	if (!force && (victim_line->vpc > (spp->pgs_per_line / 8))) {
 		return NULL;
 	}
 
@@ -666,31 +768,8 @@ static struct line *select_victim_line(struct conv_ftl *conv_ftl, bool force)
 }
 
 /* here ppa identifies the block we want to clean */
-static void clean_one_block(struct conv_ftl *conv_ftl, struct ppa *ppa)
-{
-	struct ssdparams *spp = &conv_ftl->ssd->sp;
-	struct nand_page *pg_iter = NULL;
-	int cnt = 0;
-	int pg;
-
-	for (pg = 0; pg < spp->pgs_per_blk; pg++) {
-		ppa->g.pg = pg;
-		pg_iter = get_pg(conv_ftl->ssd, ppa);
-		/* there shouldn't be any free page in victim blocks */
-		NVMEV_ASSERT(pg_iter->status != PG_FREE);
-		if (pg_iter->status == PG_VALID) {
-			gc_read_page(conv_ftl, ppa);
-			/* delay the maptbl update until "write" happens */
-			gc_write_page(conv_ftl, ppa);
-			cnt++;
-		}
-	}
-
-	NVMEV_ASSERT(get_blk(conv_ftl->ssd, ppa)->vpc == cnt);
-}
-
-/* here ppa identifies the block we want to clean */
-static void clean_one_flashpg(struct conv_ftl *conv_ftl, struct ppa *ppa)
+static void clean_one_flashpg(struct conv_ftl *conv_ftl, struct ppa *ppa,
+			      struct gc_stats *stats)
 {
 	struct ssdparams *spp = &conv_ftl->ssd->sp;
 	struct convparams *cpp = &conv_ftl->cp;
@@ -723,7 +802,7 @@ static void clean_one_flashpg(struct conv_ftl *conv_ftl, struct ppa *ppa)
 			.interleave_pci_dma = false,
 			.ppa = &ppa_copy,
 		};
-		completed_time = ssd_advance_nand(conv_ftl->ssd, &gcr);
+		completed_time = gc_advance_nand(conv_ftl, &gcr, stats);
 	}
 
 	for (i = 0; i < spp->pgs_per_flashpg; i++) {
@@ -732,7 +811,7 @@ static void clean_one_flashpg(struct conv_ftl *conv_ftl, struct ppa *ppa)
 		/* there shouldn't be any free page in victim blocks */
 		if (pg_iter->status == PG_VALID) {
 			/* delay the maptbl update until "write" happens */
-			gc_write_page(conv_ftl, &ppa_copy);
+			gc_write_page(conv_ftl, &ppa_copy, completed_time, stats);
 		}
 
 		ppa_copy.g.pg++;
@@ -750,19 +829,32 @@ static void mark_line_free(struct conv_ftl *conv_ftl, struct ppa *ppa)
 	lm->free_line_cnt++;
 }
 
-static int do_gc(struct conv_ftl *conv_ftl, bool force)
+static int do_gc(struct conv_ftl *conv_ftl, struct nvmev_latency_sample *latency)
 {
 	struct line *victim_line = NULL;
 	struct ssdparams *spp = &conv_ftl->ssd->sp;
-	struct ppa ppa;
+	struct ppa ppa = { .ppa = 0 };
+	struct nvmev_gc_event event;
+	struct gc_stats stats = {
+		.start_ns = cpu_clock(conv_ftl->ssd->cpu_nr_dispatcher),
+		.latency = latency,
+	};
 	int flashpg;
 
-	victim_line = select_victim_line(conv_ftl, force);
+	victim_line = select_victim_line(conv_ftl);
 	if (!victim_line) {
 		return -1;
 	}
 
 	ppa.g.blk = victim_line->id;
+	nvmev_gc_begin(&event, conv_ftl->partition_id, GC_DATA, stats.start_ns);
+	event.victims = 1;
+	event.victim_ids[0] = victim_line->id;
+	event.valid_bytes = (u64)victim_line->vpc * spp->pgsz;
+	event.net_bytes = (u64)victim_line->ipc * spp->pgsz;
+	stats.start_ppa = ppa;
+	stats.end_ns = stats.start_ns;
+	conv_ftl->gc_count++;
 	NVMEV_DEBUG_VERBOSE("GC-ing line:%d,ipc=%d(%d),victim=%d,full=%d,free=%d\n", ppa.g.blk,
 		    victim_line->ipc, victim_line->vpc, conv_ftl->lm.victim_line_cnt,
 		    conv_ftl->lm.full_line_cnt, conv_ftl->lm.free_line_cnt);
@@ -776,13 +868,10 @@ static int do_gc(struct conv_ftl *conv_ftl, bool force)
 		ppa.g.pg = flashpg * spp->pgs_per_flashpg;
 		for (ch = 0; ch < spp->nchs; ch++) {
 			for (lun = 0; lun < spp->luns_per_ch; lun++) {
-				struct nand_lun *lunp;
-
 				ppa.g.ch = ch;
 				ppa.g.lun = lun;
 				ppa.g.pl = 0;
-				lunp = get_lun(conv_ftl->ssd, &ppa);
-				clean_one_flashpg(conv_ftl, &ppa);
+				clean_one_flashpg(conv_ftl, &ppa, &stats);
 
 				if (flashpg == (spp->flashpgs_per_blk - 1)) {
 					struct convparams *cpp = &conv_ftl->cp;
@@ -797,10 +886,9 @@ static int do_gc(struct conv_ftl *conv_ftl, bool force)
 							.interleave_pci_dma = false,
 							.ppa = &ppa,
 						};
-						ssd_advance_nand(conv_ftl->ssd, &gce);
+						gc_advance_nand(conv_ftl, &gce, &stats);
 					}
 
-					lunp->gc_endtime = lunp->next_lun_avail_time;
 				}
 			}
 		}
@@ -808,16 +896,22 @@ static int do_gc(struct conv_ftl *conv_ftl, bool force)
 
 	/* update line status */
 	mark_line_free(conv_ftl, &ppa);
+	/* Cover metadata work and every scheduled GC completion; exclude log I/O. */
+	stats.end_ns = max(stats.end_ns, cpu_clock(conv_ftl->ssd->cpu_nr_dispatcher));
+	event.data_bytes = stats.valid_pages * spp->pgsz;
+	event.lines = 1;
+	nvmev_gc_end(&event, 0, stats.end_ns, -1);
+	record_gc(conv_ftl, &stats);
 
 	return 0;
 }
 
-static void foreground_gc(struct conv_ftl *conv_ftl)
+static void foreground_gc(struct conv_ftl *conv_ftl, struct nvmev_latency_sample *latency)
 {
 	if (should_gc_high(conv_ftl)) {
 		NVMEV_DEBUG_VERBOSE("should_gc_high passed");
 		/* perform GC here until !should_gc(conv_ftl) */
-		do_gc(conv_ftl, true);
+		do_gc(conv_ftl, latency);
 	}
 }
 
@@ -830,6 +924,55 @@ static bool is_same_flash_page(struct conv_ftl *conv_ftl, struct ppa ppa1, struc
 	return (ppa1.h.blk_in_ssd == ppa2.h.blk_in_ssd) && (ppa1_page == ppa2_page);
 }
 
+static bool conv_pending_ppa(struct conv_ftl *ftl, struct ppa p)
+{
+	u32 pages = ftl->ssd->sp.pgs_per_oneshotpg;
+
+	p.g.pg -= p.g.pg % pages;
+	return ftl->pending.pages && ftl->pending.first.ppa == p.ppa;
+}
+
+static u64 conv_program_pending(struct conv_ftl *ftl, struct nvmev_request *req,
+			       struct nvmev_result *ret, u64 start)
+{
+	struct conv_pending_write *pending = &ftl->pending;
+	struct ssdparams *sp = &ftl->ssd->sp;
+	u32 padding = sp->pgs_per_oneshotpg - pending->pages;
+	struct nand_cmd program = {
+		.type = USER_IO,
+		.cmd = NAND_WRITE,
+		.xfer_size = sp->pgsz * sp->pgs_per_oneshotpg,
+		.stime = max(start, pending->ready),
+		.ppa = &pending->first,
+		.latency = &ret->latency,
+	};
+	u64 done;
+	u32 i;
+
+	if (!pending->pages)
+		return start;
+	for (i = 0; i < padding; i++) {
+		struct ppa pad = get_new_page(ftl, USER_IO);
+		struct nand_page *pg = get_pg(ftl->ssd, &pad);
+
+		NVMEV_ASSERT(pg->status == PG_FREE);
+		pg->status = PG_INVALID;
+		get_blk(ftl->ssd, &pad)->ipc++;
+		get_line(ftl, &pad)->ipc++;
+		advance_write_pointer(ftl, USER_IO);
+	}
+	/* Defer the normal GC credit check to the write path. */
+	ftl->wfc.write_credits -= padding;
+	ftl->ssd->data_padding_bytes += (u64)padding * sp->pgsz;
+	done = ssd_advance_nand(ftl->ssd, &program);
+	ssd_record_buffered_program(ftl->ssd, pending->first, pending->ready, done);
+	schedule_internal_operation(req->sq_id, done, ftl->ssd->write_buffer,
+				    pending->pages * sp->pgsz);
+	pending->pages = 0;
+	pending->ready = 0;
+	return done;
+}
+
 static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvmev_result *ret)
 {
 	struct conv_ftl *conv_ftls = (struct conv_ftl *)ns->ftls;
@@ -838,8 +981,8 @@ static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvm
 	struct ssdparams *spp = &conv_ftl->ssd->sp;
 
 	struct nvme_command *cmd = req->cmd;
-	uint64_t lba = cmd->rw.slba;
-	uint64_t nr_lba = (cmd->rw.length + 1);
+	uint64_t lba = le64_to_cpu(cmd->rw.slba);
+	uint64_t nr_lba = (uint64_t)le16_to_cpu(cmd->rw.length) + 1;
 	uint64_t start_lpn = lba / spp->secs_per_pg;
 	uint64_t end_lpn = (lba + nr_lba - 1) / spp->secs_per_pg;
 	uint64_t lpn;
@@ -854,6 +997,7 @@ static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvm
 		.cmd = NAND_READ,
 		.stime = nsecs_start,
 		.interleave_pci_dma = true,
+		.latency = &ret->latency,
 	};
 
 	NVMEV_ASSERT(conv_ftls);
@@ -861,23 +1005,31 @@ static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvm
 	if ((end_lpn / nr_parts) >= spp->tt_pgs) {
 		NVMEV_ERROR("%s: lpn passed FTL range (start_lpn=%lld > tt_pgs=%ld)\n", __func__,
 			    start_lpn, spp->tt_pgs);
-		return false;
+		ret->status = NVME_SC_LBA_RANGE;
+		return true;
 	}
 
+	ret->read_hits.read_lpns = end_lpn - start_lpn + 1;
+	ret->read_hits.dram_hits = ret->read_hits.read_lpns;
 	if (LBA_TO_BYTE(nr_lba) <= (KB(4) * nr_parts)) {
 		srd.stime += spp->fw_4kb_rd_lat;
 	} else {
 		srd.stime += spp->fw_rd_lat;
 	}
+	nvmev_latency_span(&ret->latency, LAT_FIRMWARE, nsecs_start, srd.stime);
 
+	/* Unwritten pages still incur firmware latency. */
+	nsecs_latest = srd.stime;
 	for (i = 0; (i < nr_parts) && (start_lpn <= end_lpn); i++, start_lpn++) {
 		conv_ftl = &conv_ftls[start_lpn % nr_parts];
 		xfer_size = 0;
-		prev_ppa = get_maptbl_ent(conv_ftl, start_lpn / nr_parts);
+		prev_ppa.ppa = UNMAPPED_PPA;
 
 		/* normal IO read path */
 		for (lpn = start_lpn; lpn <= end_lpn; lpn += nr_parts) {
 			uint64_t local_lpn;
+			u64 forward;
+			bool pending;
 			struct ppa cur_ppa;
 
 			local_lpn = lpn / nr_parts;
@@ -890,8 +1042,11 @@ static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvm
 				continue;
 			}
 
+			pending = conv_pending_ppa(conv_ftl, cur_ppa);
+			forward = ssd_buffer_read_start(conv_ftl->ssd, cur_ppa, srd.stime,
+							pending ? conv_ftl->pending.ready : 0);
 			// aggregate read io in same flash page
-			if (mapped_ppa(&prev_ppa) &&
+			if (!forward && !pending && xfer_size &&
 			    is_same_flash_page(conv_ftl, cur_ppa, prev_ppa)) {
 				xfer_size += spp->pgsz;
 				continue;
@@ -904,6 +1059,16 @@ static bool conv_read(struct nvmev_ns *ns, struct nvmev_request *req, struct nvm
 				nsecs_latest = max(nsecs_completed, nsecs_latest);
 			}
 
+			if (forward) {
+				nsecs_completed = ssd_advance_buffer_read(conv_ftl->ssd, forward,
+									  &ret->latency);
+				nsecs_latest = max(nsecs_completed, nsecs_latest);
+				xfer_size = 0;
+				continue;
+			}
+			if (pending)
+				conv_program_pending(conv_ftl, req, ret, srd.stime);
+			/* The NAND read shares the program's LUN and waits for it. */
 			xfer_size = spp->pgsz;
 			prev_ppa = cur_ppa;
 		}
@@ -932,8 +1097,8 @@ static bool conv_write(struct nvmev_ns *ns, struct nvmev_request *req, struct nv
 	struct buffer *wbuf = conv_ftl->ssd->write_buffer;
 
 	struct nvme_command *cmd = req->cmd;
-	uint64_t lba = cmd->rw.slba;
-	uint64_t nr_lba = (cmd->rw.length + 1);
+	uint64_t lba = le64_to_cpu(cmd->rw.slba);
+	uint64_t nr_lba = (uint64_t)le16_to_cpu(cmd->rw.length) + 1;
 	uint64_t start_lpn = lba / spp->secs_per_pg;
 	uint64_t end_lpn = (lba + nr_lba - 1) / spp->secs_per_pg;
 
@@ -943,34 +1108,28 @@ static bool conv_write(struct nvmev_ns *ns, struct nvmev_request *req, struct nv
 	uint64_t nsecs_latest;
 	uint64_t nsecs_xfer_completed;
 	uint32_t allocated_buf_size;
-
-	struct nand_cmd swr = {
-		.type = USER_IO,
-		.cmd = NAND_WRITE,
-		.interleave_pci_dma = false,
-		.xfer_size = spp->pgsz * spp->pgs_per_oneshotpg,
-	};
+	uint32_t buffer_bytes = (end_lpn - start_lpn + 1) * spp->pgsz;
 
 	NVMEV_DEBUG_VERBOSE("%s: start_lpn=%lld, len=%lld, end_lpn=%lld", __func__, start_lpn, nr_lba, end_lpn);
 	if ((end_lpn / nr_parts) >= spp->tt_pgs) {
 		NVMEV_ERROR("%s: lpn passed FTL range (start_lpn=%lld > tt_pgs=%ld)\n",
 				__func__, start_lpn, spp->tt_pgs);
-		return false;
+		ret->status = NVME_SC_LBA_RANGE;
+		return true;
 	}
 
-	allocated_buf_size = buffer_allocate(wbuf, LBA_TO_BYTE(nr_lba));
-	if (allocated_buf_size < LBA_TO_BYTE(nr_lba))
+	/* Each touched mapping page consumes 4 KiB, including partial-page writes. */
+	allocated_buf_size = buffer_allocate(wbuf, buffer_bytes);
+	if (allocated_buf_size < buffer_bytes)
 		return false;
 
 	nsecs_latest =
-		ssd_advance_write_buffer(conv_ftl->ssd, req->nsecs_start, LBA_TO_BYTE(nr_lba));
+		ssd_advance_write_buffer(conv_ftl->ssd, req->nsecs_start, LBA_TO_BYTE(nr_lba),
+					 &ret->latency);
 	nsecs_xfer_completed = nsecs_latest;
-
-	swr.stime = nsecs_latest;
 
 	for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
 		uint64_t local_lpn;
-		uint64_t nsecs_completed = 0;
 		struct ppa ppa;
 
 		conv_ftl = &conv_ftls[lpn % nr_parts];
@@ -993,26 +1152,32 @@ static bool conv_write(struct nvmev_ns *ns, struct nvmev_request *req, struct nv
 		set_rmap_ent(conv_ftl, local_lpn, &ppa);
 
 		mark_page_valid(conv_ftl, &ppa);
+		if (!conv_ftl->pending.pages)
+			conv_ftl->pending.first = ppa;
+		conv_ftl->pending.pages++;
+		conv_ftl->pending.ready = max(conv_ftl->pending.ready, nsecs_xfer_completed);
 
 		/* need to advance the write pointer here */
 		advance_write_pointer(conv_ftl, USER_IO);
 
 		/* Aggregate write io in flash page */
 		if (last_pg_in_wordline(conv_ftl, &ppa)) {
-			swr.ppa = &ppa;
+			u64 done = conv_program_pending(conv_ftl, req, ret, nsecs_xfer_completed);
 
-			nsecs_completed = ssd_advance_nand(conv_ftl->ssd, &swr);
-			nsecs_latest = max(nsecs_completed, nsecs_latest);
-
-			schedule_internal_operation(req->sq_id, nsecs_completed, wbuf,
-						    spp->pgs_per_oneshotpg * spp->pgsz);
+			nsecs_latest = max(nsecs_latest, done);
 		}
 
 		consume_write_credit(conv_ftl);
-		check_and_refill_write_credit(conv_ftl);
+		check_and_refill_write_credit(conv_ftl, &ret->latency);
 	}
 
-	if ((cmd->rw.control & NVME_RW_FUA) || (spp->write_early_completion == 0)) {
+	if ((le16_to_cpu(cmd->rw.control) & NVME_RW_FUA) || (spp->write_early_completion == 0)) {
+		for (lpn = start_lpn; lpn <= end_lpn && lpn - start_lpn < nr_parts; lpn++) {
+			u64 done = conv_program_pending(&conv_ftls[lpn % nr_parts], req, ret,
+							nsecs_xfer_completed);
+
+			nsecs_latest = max(nsecs_latest, done);
+		}
 		/* Wait all flash operations */
 		ret->nsecs_target = nsecs_latest;
 	} else {
@@ -1030,9 +1195,12 @@ static void conv_flush(struct nvmev_ns *ns, struct nvmev_request *req, struct nv
 	uint32_t i;
 	struct conv_ftl *conv_ftls = (struct conv_ftl *)ns->ftls;
 
-	start = local_clock();
+	start = req->nsecs_start;
 	latest = start;
 	for (i = 0; i < ns->nr_parts; i++) {
+		u64 done = conv_program_pending(&conv_ftls[i], req, ret, start);
+
+		latest = max(latest, done);
 		latest = max(latest, ssd_next_idle_time(conv_ftls[i].ssd));
 	}
 
@@ -1040,14 +1208,31 @@ static void conv_flush(struct nvmev_ns *ns, struct nvmev_request *req, struct nv
 
 	ret->status = NVME_SC_SUCCESS;
 	ret->nsecs_target = latest;
+	nvmev_latency_span(&ret->latency, LAT_FLUSH_WAIT, start, latest);
 	return;
 }
 
-bool conv_proc_nvme_io_cmd(struct nvmev_ns *ns, struct nvmev_request *req, struct nvmev_result *ret)
+static bool conv_proc_nvme_io_cmd(struct nvmev_ns *ns, struct nvmev_request *req, struct nvmev_result *ret)
 {
 	struct nvme_command *cmd = req->cmd;
 
 	NVMEV_ASSERT(ns->csi == NVME_CSI_NVM);
+
+	if (cmd->common.opcode == nvme_cmd_read || cmd->common.opcode == nvme_cmd_write) {
+		uint64_t slba = le64_to_cpu(cmd->rw.slba);
+		uint64_t nlb = (uint64_t)le16_to_cpu(cmd->rw.length) + 1;
+		uint64_t capacity = BYTE_TO_LBA(ns->size);
+
+		/* Subtraction avoids overflowing slba + nlb on malformed commands. */
+		if (slba >= capacity || nlb > capacity - slba) {
+			ret->status = NVME_SC_LBA_RANGE;
+			return true;
+		}
+		if (LBA_TO_BYTE(nlb) > (PAGE_SIZE << MDTS)) {
+			ret->status = NVME_SC_INVALID_FIELD;
+			return true;
+		}
+	}
 
 	switch (cmd->common.opcode) {
 	case nvme_cmd_write:
@@ -1062,6 +1247,7 @@ bool conv_proc_nvme_io_cmd(struct nvmev_ns *ns, struct nvmev_request *req, struc
 		conv_flush(ns, req, ret);
 		break;
 	default:
+		ret->status = NVME_SC_INVALID_OPCODE;
 		NVMEV_ERROR("%s: command not implemented: %s (0x%x)\n", __func__,
 				nvme_opcode_string(cmd->common.opcode), cmd->common.opcode);
 		break;
@@ -1069,3 +1255,13 @@ bool conv_proc_nvme_io_cmd(struct nvmev_ns *ns, struct nvmev_request *req, struc
 
 	return true;
 }
+
+const struct nvmev_ftl_ops nvmev_conv_ops = {
+	.name = "conv",
+	.init_namespace = conv_init_namespace,
+	.remove_namespace = conv_remove_namespace,
+	.proc_io_cmd = conv_proc_nvme_io_cmd,
+	/* Same conservative bound as the original dispatcher, excluding host/sentinel. */
+	.max_internal_ops = 2 * SSD_PARTITIONS +
+		DIV_ROUND_UP((PAGE_SIZE << MDTS) + KB(4), ONESHOT_PAGE_SIZE),
+};
